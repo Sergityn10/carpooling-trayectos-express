@@ -5,6 +5,7 @@ import { NotificationsAPI } from "./utils/notifications-api.js";
 import { ReservaController } from "./controllers/reserva.js";
 import { TRAYECTO_STATUS } from "./constants/statuses.js";
 import { RoutingEngine } from "./services/routing/routing-engine.js";
+import { TrajectoryLineStringService } from "./services/spatial/trajectory-linestring-service.js";
 
 function getMessagesBaseHeaders() {
   const headers = {
@@ -339,6 +340,19 @@ async function tickTrayectoStatusAndNotify() {
         await notifyTrayectoFinalizado(trayecto);
       } catch (e) {
         console.error("Error enviando emails de trayecto finalizado:", e);
+      }
+
+      try {
+        await TrajectoryLineStringService.processTrayectoSpatialComparison(
+          trayecto.id,
+        );
+      } catch (e) {
+        console.error(
+          "[cron] Error procesando LineStrings del trayecto",
+          trayecto.id,
+          ":",
+          e,
+        );
       }
 
       try {

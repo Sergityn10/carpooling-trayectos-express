@@ -1,5 +1,6 @@
 import pkg from "@prisma/client";
 import { PrismaMariaDb } from "@prisma/adapter-mariadb";
+import { SpatialConfigService } from "../../app/services/spatial/spatial-config-service.js";
 
 const { PrismaClient } = pkg;
 
@@ -56,6 +57,10 @@ export async function setupTestDB() {
     await seedStatusCAEs(prisma);
     console.log("✅ Status CAEs seed completado");
 
+    // Seed de spatial_config
+    await SpatialConfigService.seedSpatialConfig(prisma);
+    console.log("✅ Spatial config seed completado");
+
   } catch (error) {
     console.error("❌ Error en setupTestDB:", error.message);
     throw error;
@@ -71,6 +76,8 @@ export async function cleanTestDB() {
 
   // Orden de borrado respetando foreign keys
   const tablesToClean = [
+    "trayecto_coincidencias",
+    "trayecto_linestrings",
     "eventos_trayectos",
     "recorridos",
     "recogidas",

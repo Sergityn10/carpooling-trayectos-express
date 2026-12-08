@@ -76,3 +76,23 @@ export const CAE_REPORT_STATUS_VALUES = Object.freeze([
   CAE_REPORT_STATUS.SENT,
   CAE_REPORT_STATUS.REVIEWED,
 ]);
+
+export const SPATIAL_ROLE = Object.freeze({
+  DRIVER: "DRIVER",
+  PASSENGER: "PASSENGER",
+});
+
+export const SPATIAL_MATCH_STATUS = Object.freeze({
+  MATCHED: "MATCHED",
+  NOT_MATCHED: "NOT_MATCHED",
+  INSUFFICIENT_DATA: "INSUFFICIENT_DATA",
+  ERROR: "ERROR",
+});
+
+export const SPATIAL_CAE_STATUS = Object.freeze({
+  PENDING: "PENDING",
+  OK: "OK",
+  WARNING: "WARNING",
+  FAILED: "FAILED",
+  NO_DATA: "NO_DATA",
+});

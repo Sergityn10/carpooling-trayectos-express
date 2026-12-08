@@ -14,6 +14,7 @@ import {
   RESERVA_STATUS,
 } from "../constants/statuses.js";
 import { CAEUtils } from "../utils/cae.js";
+import { TrajectoryLineStringService } from "../services/spatial/trajectory-linestring-service.js";
 import { ReservaController } from "./reserva.js";
 import { PaginationUtils } from "../utils/pagination.js";
 import { RoutingEngine } from "../services/routing/routing-engine.js";
@@ -511,6 +512,7 @@ async function crearTrayecto(req, res) {
     destino_lng,
     origen_lat,
     origen_lng,
+    id_organization,
   } = validation.data;
   let conductor_id = conductor;
   console.log(
@@ -771,6 +773,7 @@ async function crearTrayecto(req, res) {
         overview_polyline: overviewPolyline,
         routeIndex,
         evento_id: evento_id ?? null,
+        id_organization: id_organization ?? null,
       },
     });
     result = true;
@@ -837,6 +840,7 @@ async function crearTrayecto(req, res) {
         precio,
         conductor,
         evento_id: evento_id ?? null,
+        id_organization: id_organization ?? null,
         origen_lat: originDetails.lat,
         origen_lng: originDetails.lng,
         destino_lat: destinationDetails.lat,
@@ -874,6 +878,7 @@ async function crearTrayecto(req, res) {
     vehiculo_id: vehiculo_id || null,
     precio_conductor: precioConductor,
     precio,
+    id_organization: id_organization ?? null,
   };
 
   if (!MESSAGES_URL) {
@@ -1687,13 +1692,30 @@ async function finalizarTrayecto(req, res) {
     console.error("Error creando evento de finalizacion:", e);
   }
 
-  CAEUtils.generateInfoCAE(trayectoId).catch((e) => {
+  let spatialResult = null;
+  try {
+    spatialResult =
+      await TrajectoryLineStringService.processTrayectoSpatialComparison(
+        trayectoId,
+      );
+  } catch (e) {
+    console.error("[Spatial] Error procesando LineStrings del trayecto:", e);
+  }
+
+  CAEUtils.generateInfoCAE(trayectoId, { spatialResult }).catch((e) => {
     console.error("[CAE] Error generando informe:", e);
   });
 
   return res.status(200).send({
     status: "Success",
     message: "Trayecto finalizado y notificado correctamente",
+    spatial_validation: spatialResult
+      ? {
+          validation_status: spatialResult.validationStatus,
+          summary: spatialResult.summaryNotes,
+          matches_count: spatialResult.matches.length,
+        }
+      : null,
   });
 }
 
@@ -1864,6 +1886,9 @@ async function patchTrayecto(req, res) {
   updateData.conductor = conductor;
   updateData.vehiculo_id = vehiculo_id || null;
   updateData.routeIndex = routeIndex;
+  if (validation.data.id_organization !== undefined) {
+    updateData.id_organization = validation.data.id_organization;
+  }
 
   if (precio === 0) {
     updateData.precio = 0;
@@ -3070,7 +3095,7 @@ async function obtenerEstadoTrayectoPasajero(req, res) {
 async function adminGetAllTrayectos(req, res) {
   try {
     const { page, limit, offset } = PaginationUtils.parsePaginationParams(req);
-    const { status, conductor, evento_id, fechaDesde, fechaHasta, search } =
+    const { status, conductor, evento_id, id_organization, fechaDesde, fechaHasta, search } =
       req.query;
 
     const where = {};
@@ -3093,6 +3118,10 @@ async function adminGetAllTrayectos(req, res) {
 
     if (evento_id) {
       where.evento_id = evento_id;
+    }
+
+    if (id_organization) {
+      where.id_organization = id_organization;
     }
 
     if (fechaDesde || fechaHasta) {
@@ -3240,6 +3269,7 @@ async function adminUpdateTrayecto(req, res) {
       "destino_lat",
       "destino_lng",
       "evento_id",
+      "id_organization",
     ];
 
     const updateData = {};

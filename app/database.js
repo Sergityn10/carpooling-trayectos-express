@@ -1,6 +1,7 @@
 import pkg from "@prisma/client";
 import { PrismaMariaDb } from "@prisma/adapter-mariadb";
 import dotenv from "dotenv";
+import { SpatialConfigService } from "./services/spatial/spatial-config-service.js";
 
 dotenv.config();
 
@@ -127,6 +128,9 @@ const initDatabase = async () => {
       create: status,
     });
   }
+
+  // Seed/inicializar configuración espacial por defecto sin sobrescribir cambios de Admin
+  await SpatialConfigService.seedSpatialConfig(prisma);
 };
 
 const getConnection = async () => {

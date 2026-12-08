@@ -6,13 +6,14 @@ import { UsersAPI } from "../utils/users-api.js";
 
 async function adminGetAllReservas(req, res) {
   const { page, limit, offset } = PaginationUtils.parsePaginationParams(req);
-  const { status, user_id, id_trayecto, trip_outcome } = req.query;
+  const { status, user_id, id_trayecto, trip_outcome, id_organization } = req.query;
 
   const where = {
     ...(status && { status }),
     ...(user_id && { user_id }),
     ...(id_trayecto && { id_trayecto }),
     ...(trip_outcome && { trip_outcome }),
+    ...(id_organization && { id_organization }),
   };
 
   const orderBy = req.query.orderBy || "created_at";
@@ -73,6 +74,7 @@ async function adminUpdateReserva(req, res) {
       "trip_outcome_reason",
       "trip_outcome_at",
       "stripe_payment_intent_status",
+      "id_organization",
     ];
     const updateData = {};
     for (const field of allowedFields) {

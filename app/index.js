@@ -14,6 +14,7 @@ import { UbicacionesController } from "./controllers/ubicaciones.js";
 import { FrequentRoutesController } from "./controllers/frequents-routes.js";
 import { RecorridosController } from "./controllers/recorridos.js";
 import { RecogidasController } from "./controllers/recogidas.js";
+import { SpatialController } from "./controllers/spatial.js";
 import {
   startTrayectoSoonReminderCron,
   startTrayectoChatCleanupCron,
@@ -338,6 +339,23 @@ app.delete(
   mutationLimiter,
   async (req, res) => {
     TrayectosController.eliminarTrayecto(req, res);
+  },
+);
+
+// SPATIAL LINESTRINGS & COINCIDENCIAS
+app.get(
+  "/api/trayecto/:id/linestrings",
+  utilsAuthentication.authenticate,
+  async (req, res) => {
+    SpatialController.obtenerLineStringsTrayecto(req, res);
+  },
+);
+
+app.get(
+  "/api/trayecto/:id/coincidencias",
+  utilsAuthentication.authenticate,
+  async (req, res) => {
+    SpatialController.obtenerCoincidenciasTrayecto(req, res);
   },
 );
 
@@ -1595,6 +1613,61 @@ app.delete(
       });
     }
     AdminController.adminDeleteInfoCAE(req, res);
+  },
+);
+
+// ============= ADMIN: CONFIGURACIÓN Y REVISIÓN ESPACIAL (LINESTRING) =============
+app.get(
+  "/api/admin/spatial-config",
+  utilsAuthentication.authenticate,
+  utilsAuthentication.requireAdmin,
+  async (req, res) => {
+    SpatialController.obtenerSpatialConfig(req, res);
+  },
+);
+
+app.patch(
+  "/api/admin/spatial-config",
+  utilsAuthentication.authenticate,
+  utilsAuthentication.requireAdmin,
+  async (req, res) => {
+    SpatialController.actualizarSpatialConfig(req, res);
+  },
+);
+
+app.put(
+  "/api/admin/spatial-config",
+  utilsAuthentication.authenticate,
+  utilsAuthentication.requireAdmin,
+  async (req, res) => {
+    SpatialController.actualizarSpatialConfig(req, res);
+  },
+);
+
+app.get(
+  "/api/admin/spatial-failures",
+  utilsAuthentication.authenticate,
+  utilsAuthentication.requireAdmin,
+  async (req, res) => {
+    SpatialController.listarFallosEspaciales(req, res);
+  },
+);
+
+app.get(
+  "/api/admin/trayectos/:id/spatial-review",
+  utilsAuthentication.authenticate,
+  utilsAuthentication.requireAdmin,
+  async (req, res) => {
+    SpatialController.obtenerRevisionEspacialAdmin(req, res);
+  },
+);
+
+app.post(
+  "/api/admin/trayectos/:id/spatial-recalculate",
+  utilsAuthentication.authenticate,
+  utilsAuthentication.requireAdmin,
+  async (req, res) => {
+    SpatialController.recalcularEspacialAdmin(req, res);
   },
 );
 

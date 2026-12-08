@@ -7,7 +7,10 @@ import {
   CAE_STATUS,
   CAE_REPORT_STATUS,
   CAE_REPORT_STATUS_VALUES,
+  SPATIAL_CAE_STATUS,
 } from "../constants/statuses.js";
+import { SpatialConfigService } from "../services/spatial/spatial-config-service.js";
+import { TrajectoryLineStringService } from "../services/spatial/trajectory-linestring-service.js";
 
 dotenv.config();
 
@@ -44,7 +47,314 @@ function totalKmFromPoints(points) {
   return total;
 }
 
-async function generateInfoCAE(trayectoId) {
+/**
+ * Calcula métricas CAE (km recorridos, km con compañía, kWh, EUR y estado de validación espacial)
+ * reutilizado tanto en la generación inicial como en el recálculo por Admin.
+ */
+async function computeCAEMetricsFromTrayecto(
+  trayectoId,
+  trayecto,
+  spatialResult,
+  { prismaClient = prisma } = {},
+) {
+  const [eventos, reservas, conductorPointsRaw] = await Promise.all([
+    prismaClient.eventoTrayecto.findMany({
+      where: { id_trayecto: trayectoId },
+      include: { TipoEvento: { select: { nombre: true } } },
+      orderBy: { created_at: "asc" },
+    }),
+    prismaClient.reserva.findMany({
+      where: {
+        id_trayecto: trayectoId,
+        NOT: { status: "canceled" },
+      },
+      select: { id_reserva: true, user_id: true },
+    }),
+    prismaClient.recorrido.findMany({
+      where: { id_trayecto: trayectoId, user_id: trayecto.conductor },
+      orderBy: { created_at: "asc" },
+      select: { lat: true, lng: true, created_at: true },
+    }),
+  ]);
+
+  const pickupEvents = eventos.filter(
+    (e) => e.TipoEvento?.nombre === "recogida" && e.id_reserva,
+  );
+  const dropoffEvents = eventos.filter(
+    (e) => e.TipoEvento?.nombre === "llegada_destino" && e.id_reserva,
+  );
+  const comienzoEvent = eventos.find(
+    (e) => e.TipoEvento?.nombre === "comienzo",
+  );
+  const finalizacionEvent = eventos.find(
+    (e) => e.TipoEvento?.nombre === "finalizacion",
+  );
+
+  const eventoTipos = eventos.map((e) => e.TipoEvento?.nombre).filter(Boolean);
+  console.log(
+    `[CAE] Eventos detectados en trayecto ${trayectoId}: [${eventoTipos.join(", ")}]`,
+  );
+  if (comienzoEvent) {
+    console.log(
+      `[CAE] Inicio real del trayecto: ${comienzoEvent.created_at.toISOString()} (lat=${comienzoEvent.lat}, lng=${comienzoEvent.lng})`,
+    );
+  }
+  if (finalizacionEvent) {
+    console.log(
+      `[CAE] Fin real del trayecto: ${finalizacionEvent.created_at.toISOString()} (lat=${finalizacionEvent.lat}, lng=${finalizacionEvent.lng})`,
+    );
+  }
+
+  const tripStartTime = comienzoEvent ? comienzoEvent.created_at : null;
+  const tripEndTime = finalizacionEvent ? finalizacionEvent.created_at : null;
+
+  if (
+    finalizacionEvent &&
+    finalizacionEvent.lat != null &&
+    trayecto.destino_lat != null
+  ) {
+    const distToDest = haversineKm(
+      finalizacionEvent.lat,
+      finalizacionEvent.lng,
+      trayecto.destino_lat,
+      trayecto.destino_lng,
+    );
+    if (distToDest > 2) {
+      console.warn(
+        `[CAE] ⚠️ El trayecto ${trayectoId} finalizó a ${distToDest.toFixed(2)} km del destino planificado. ` +
+          `Usando coordenadas reales de finalización para el cálculo.`,
+      );
+    }
+  }
+
+  let filteredPoints = conductorPointsRaw;
+  if (tripStartTime || tripEndTime) {
+    filteredPoints = conductorPointsRaw.filter((p) => {
+      if (tripStartTime && p.created_at < tripStartTime) return false;
+      if (tripEndTime && p.created_at > tripEndTime) return false;
+      return true;
+    });
+    if (filteredPoints.length < conductorPointsRaw.length) {
+      console.log(
+        `[CAE] Filtrados ${conductorPointsRaw.length - filteredPoints.length} puntos de recorrido fuera del rango temporal del trayecto ` +
+          `(${filteredPoints.length}/${conductorPointsRaw.length} puntos válidos)`,
+      );
+    }
+  }
+
+  let conductorPoints = filteredPoints;
+  if (comienzoEvent && comienzoEvent.lat != null) {
+    const startPoint = {
+      lat: comienzoEvent.lat,
+      lng: comienzoEvent.lng,
+      created_at: comienzoEvent.created_at,
+    };
+    const hasNearStart =
+      filteredPoints.length > 0 &&
+      Math.abs(
+        filteredPoints[0].created_at.getTime() -
+          comienzoEvent.created_at.getTime(),
+      ) < 30000;
+    if (!hasNearStart) {
+      conductorPoints = [startPoint, ...conductorPoints];
+    }
+  }
+  if (finalizacionEvent && finalizacionEvent.lat != null) {
+    const endPoint = {
+      lat: finalizacionEvent.lat,
+      lng: finalizacionEvent.lng,
+      created_at: finalizacionEvent.created_at,
+    };
+    const hasNearEnd =
+      filteredPoints.length > 0 &&
+      Math.abs(
+        filteredPoints[filteredPoints.length - 1].created_at.getTime() -
+          finalizacionEvent.created_at.getTime(),
+      ) < 30000;
+    if (!hasNearEnd) {
+      conductorPoints = [...conductorPoints, endPoint];
+    }
+  }
+
+  if (conductorPoints.length >= 2 && process.env.GOOGLE_MAPS_API_KEY) {
+    try {
+      console.log(
+        `[CAE] Snap to Roads para ${conductorPoints.length} puntos del trayecto ${trayectoId}`,
+      );
+      const snappedCoords = await GoogleMapsProvider.snapToRoads(
+        conductorPoints.map((p) => ({ lat: p.lat, lng: p.lng })),
+      );
+
+      if (snappedCoords.length === conductorPoints.length) {
+        conductorPoints = conductorPoints.map((p, i) => ({
+          lat: snappedCoords[i].lat,
+          lng: snappedCoords[i].lng,
+          created_at: p.created_at,
+        }));
+      }
+    } catch (e) {
+      console.warn(
+        `[CAE] Error en Snap to Roads, usando coordenadas originales:`,
+        e.message,
+      );
+    }
+  }
+
+  let kmRecorridos = 0;
+  let kmCalculationMethod = "none";
+
+  if (conductorPoints.length >= 2) {
+    kmRecorridos = totalKmFromPoints(conductorPoints);
+    kmCalculationMethod = "recorrido+eventos";
+  } else if (
+    comienzoEvent &&
+    comienzoEvent.lat != null &&
+    finalizacionEvent &&
+    finalizacionEvent.lat != null
+  ) {
+    kmRecorridos = haversineKm(
+      comienzoEvent.lat,
+      comienzoEvent.lng,
+      finalizacionEvent.lat,
+      finalizacionEvent.lng,
+    );
+    kmCalculationMethod = "comienzo→finalizacion";
+  } else if (trayecto.origen_lat != null && trayecto.destino_lat != null) {
+    kmRecorridos = haversineKm(
+      trayecto.origen_lat,
+      trayecto.origen_lng,
+      trayecto.destino_lat,
+      trayecto.destino_lng,
+    );
+    kmCalculationMethod = "origen→destino (planificado)";
+  }
+
+  console.log(
+    `[CAE] km_recorridos calculados (${kmCalculationMethod}): ${kmRecorridos.toFixed(2)} km`,
+  );
+
+  const reservaUserMap = new Map(
+    reservas.map((r) => [r.id_reserva, r.user_id]),
+  );
+
+  const passengerSegments = [];
+  for (const pickup of pickupEvents) {
+    const dropoff = dropoffEvents.find(
+      (d) => d.id_reserva === pickup.id_reserva,
+    );
+    passengerSegments.push({
+      id_reserva: pickup.id_reserva,
+      user_id: reservaUserMap.get(pickup.id_reserva) ?? pickup.user_id,
+      pickupTime: pickup.created_at,
+      dropoffTime: dropoff ? dropoff.created_at : null,
+    });
+  }
+
+  const requireSpatialMatch = Boolean(
+    spatialResult?.configUsed?.spatial_cae_require_match,
+  );
+  const matchByReserva = new Map();
+  const matchByUser = new Map();
+  for (const m of spatialResult?.matches || []) {
+    if (m.id_reserva) matchByReserva.set(m.id_reserva, m);
+    if (m.pasajero_id) matchByUser.set(m.pasajero_id, m);
+  }
+
+  const isPassengerSpatiallyAllowed = (seg) => {
+    if (!requireSpatialMatch) return true;
+    const match =
+      matchByReserva.get(seg.id_reserva) || matchByUser.get(seg.user_id);
+    return Boolean(match && match.is_match);
+  };
+
+  let kmWithCompany = 0;
+  let kwhGenerated = 0;
+  let eurGenerated = 0;
+
+  if (conductorPoints.length >= 2) {
+    for (let i = 1; i < conductorPoints.length; i++) {
+      const segStart = conductorPoints[i - 1].created_at;
+      const segEnd = conductorPoints[i].created_at;
+      const segKm = haversineKm(
+        conductorPoints[i - 1].lat,
+        conductorPoints[i - 1].lng,
+        conductorPoints[i].lat,
+        conductorPoints[i].lng,
+      );
+
+      const passengersOnSegment = passengerSegments.filter((seg) => {
+        if (!isPassengerSpatiallyAllowed(seg)) return false;
+        const afterPickup = seg.pickupTime <= segEnd;
+        const beforeDropoff = !seg.dropoffTime || seg.dropoffTime >= segStart;
+        return afterPickup && beforeDropoff;
+      });
+
+      if (passengersOnSegment.length > 0) {
+        kmWithCompany += segKm;
+        kwhGenerated +=
+          segKm * passengersOnSegment.length * KWH_PER_PASSENGER_KM;
+        eurGenerated +=
+          segKm * passengersOnSegment.length * EUR_PER_PASSENGER_KM;
+      }
+    }
+  } else {
+    const activePassengers = passengerSegments.filter((seg) => {
+      if (!isPassengerSpatiallyAllowed(seg)) return false;
+      return (
+        !seg.dropoffTime ||
+        (tripEndTime
+          ? seg.dropoffTime > tripEndTime
+          : seg.dropoffTime > trayecto.hora)
+      );
+    });
+    if (activePassengers.length > 0) {
+      kmWithCompany = kmRecorridos;
+      kwhGenerated =
+        kmRecorridos * activePassengers.length * KWH_PER_PASSENGER_KM;
+      eurGenerated =
+        kmRecorridos * activePassengers.length * EUR_PER_PASSENGER_KM;
+    }
+  }
+
+  return {
+    km_recorridos: Math.round(kmRecorridos * 100) / 100,
+    km_with_company: Math.round(kmWithCompany * 100) / 100,
+    kwh_generated: Math.round(kwhGenerated * 100) / 100,
+    eur_generated: Math.round(eurGenerated * 100) / 100,
+    spatial_validation_status:
+      spatialResult?.validationStatus ?? SPATIAL_CAE_STATUS.NO_DATA,
+    spatial_validation_notes: spatialResult?.summaryNotes ?? null,
+  };
+}
+
+async function runSpatialComparisonSafe(
+  trayectoId,
+  { prismaClient = prisma } = {},
+) {
+  try {
+    return await TrajectoryLineStringService.processTrayectoSpatialComparison(
+      trayectoId,
+      { prismaClient },
+    );
+  } catch (spatialErr) {
+    console.error(
+      `[CAE] Error en validación espacial del trayecto ${trayectoId}:`,
+      spatialErr?.message ?? spatialErr,
+    );
+    return {
+      configUsed: await SpatialConfigService.getSpatialConfig({
+        prismaClient,
+      }).catch(() => ({
+        spatial_cae_require_match: false,
+      })),
+      matches: [],
+      validationStatus: SPATIAL_CAE_STATUS.WARNING,
+      summaryNotes: `Error ejecutando validación espacial: ${spatialErr?.message ?? "desconocido"}`,
+    };
+  }
+}
+
+async function generateInfoCAE(trayectoId, { spatialResult = null } = {}) {
   console.log(`[CAE] Generando informe para trayecto ${trayectoId}`);
 
   const trayecto = await prisma.trayecto.findUnique({
@@ -90,281 +400,17 @@ async function generateInfoCAE(trayectoId) {
       km_with_company: 0,
       kwh_generated: 0,
       status_id: pendingStatus.id,
+      spatial_validation_status: SPATIAL_CAE_STATUS.PENDING,
     },
   });
 
-  const eventos = await prisma.eventoTrayecto.findMany({
-    where: { id_trayecto: trayectoId },
-    include: { TipoEvento: { select: { nombre: true } } },
-    orderBy: { created_at: "asc" },
-  });
-
-  const reservas = await prisma.reserva.findMany({
-    where: {
-      id_trayecto: trayectoId,
-      NOT: { status: "canceled" },
-    },
-    select: { id_reserva: true, user_id: true },
-  });
-
-  const pickupEvents = eventos.filter(
-    (e) => e.TipoEvento?.nombre === "recogida" && e.id_reserva,
+  const resolvedSpatialResult =
+    spatialResult || (await runSpatialComparisonSafe(trayectoId));
+  const metrics = await computeCAEMetricsFromTrayecto(
+    trayectoId,
+    trayecto,
+    resolvedSpatialResult,
   );
-  const dropoffEvents = eventos.filter(
-    (e) => e.TipoEvento?.nombre === "llegada_destino" && e.id_reserva,
-  );
-  const comienzoEvent = eventos.find(
-    (e) => e.TipoEvento?.nombre === "comienzo",
-  );
-  const finalizacionEvent = eventos.find(
-    (e) => e.TipoEvento?.nombre === "finalizacion",
-  );
-
-  const eventoTipos = eventos.map((e) => e.TipoEvento?.nombre).filter(Boolean);
-  console.log(
-    `[CAE] Eventos detectados en trayecto ${trayectoId}: [${eventoTipos.join(", ")}]`,
-  );
-  if (comienzoEvent) {
-    console.log(
-      `[CAE] Inicio real del trayecto: ${comienzoEvent.created_at.toISOString()} (lat=${comienzoEvent.lat}, lng=${comienzoEvent.lng})`,
-    );
-  }
-  if (finalizacionEvent) {
-    console.log(
-      `[CAE] Fin real del trayecto: ${finalizacionEvent.created_at.toISOString()} (lat=${finalizacionEvent.lat}, lng=${finalizacionEvent.lng})`,
-    );
-  }
-
-  // Determinar ventana temporal real del trayecto usando eventos
-  const tripStartTime = comienzoEvent ? comienzoEvent.created_at : null;
-  const tripEndTime = finalizacionEvent ? finalizacionEvent.created_at : null;
-
-  // Validar si el trayecto terminó lejos del destino planificado
-  if (
-    finalizacionEvent &&
-    finalizacionEvent.lat != null &&
-    trayecto.destino_lat != null
-  ) {
-    const distToDest = haversineKm(
-      finalizacionEvent.lat,
-      finalizacionEvent.lng,
-      trayecto.destino_lat,
-      trayecto.destino_lng,
-    );
-    if (distToDest > 2) {
-      console.warn(
-        `[CAE] ⚠️ El trayecto ${trayectoId} finalizó a ${distToDest.toFixed(2)} km del destino planificado. ` +
-          `Usando coordenadas reales de finalización para el cálculo.`,
-      );
-    }
-  }
-
-  const conductorPointsRaw = await prisma.recorrido.findMany({
-    where: { id_trayecto: trayectoId, user_id: trayecto.conductor },
-    orderBy: { created_at: "asc" },
-    select: { lat: true, lng: true, created_at: true },
-  });
-
-  // Filtrar puntos de recorrido al rango temporal real del trayecto
-  let filteredPoints = conductorPointsRaw;
-  if (tripStartTime || tripEndTime) {
-    filteredPoints = conductorPointsRaw.filter((p) => {
-      if (tripStartTime && p.created_at < tripStartTime) return false;
-      if (tripEndTime && p.created_at > tripEndTime) return false;
-      return true;
-    });
-    if (filteredPoints.length < conductorPointsRaw.length) {
-      console.log(
-        `[CAE] Filtrados ${conductorPointsRaw.length - filteredPoints.length} puntos de recorrido fuera del rango temporal del trayecto ` +
-          `(${filteredPoints.length}/${conductorPointsRaw.length} puntos válidos)`,
-      );
-    }
-  }
-
-  // Construir lista de puntos del conductor: añadir coords de comienzo/finalizacion como extremos reales
-  let conductorPoints = filteredPoints;
-  if (comienzoEvent && comienzoEvent.lat != null) {
-    const startPoint = {
-      lat: comienzoEvent.lat,
-      lng: comienzoEvent.lng,
-      created_at: comienzoEvent.created_at,
-    };
-    // Solo añadir si no hay un punto de recorrido muy cercano en tiempo
-    const hasNearStart =
-      filteredPoints.length > 0 &&
-      Math.abs(
-        filteredPoints[0].created_at.getTime() -
-          comienzoEvent.created_at.getTime(),
-      ) < 30000;
-    if (!hasNearStart) {
-      conductorPoints = [startPoint, ...conductorPoints];
-    }
-  }
-  if (finalizacionEvent && finalizacionEvent.lat != null) {
-    const endPoint = {
-      lat: finalizacionEvent.lat,
-      lng: finalizacionEvent.lng,
-      created_at: finalizacionEvent.created_at,
-    };
-    const hasNearEnd =
-      filteredPoints.length > 0 &&
-      Math.abs(
-        filteredPoints[filteredPoints.length - 1].created_at.getTime() -
-          finalizacionEvent.created_at.getTime(),
-      ) < 30000;
-    if (!hasNearEnd) {
-      conductorPoints = [...conductorPoints, endPoint];
-    }
-  }
-
-  // Snap to Roads si hay suficientes puntos
-  if (conductorPoints.length >= 2) {
-    try {
-      console.log(
-        `[CAE] Snap to Roads para ${conductorPoints.length} puntos del trayecto ${trayectoId}`,
-      );
-      const snappedCoords = await GoogleMapsProvider.snapToRoads(
-        conductorPoints.map((p) => ({ lat: p.lat, lng: p.lng })),
-      );
-
-      if (snappedCoords.length === conductorPoints.length) {
-        conductorPoints = conductorPoints.map((p, i) => ({
-          lat: snappedCoords[i].lat,
-          lng: snappedCoords[i].lng,
-          created_at: p.created_at,
-        }));
-        console.log(
-          `[CAE] Snap to Roads completado: ${snappedCoords.length} puntos ajustados a carretera`,
-        );
-      } else {
-        console.warn(
-          `[CAE] Snap to Roads devolvió ${snappedCoords.length} puntos (esperados ${conductorPoints.length}), usando coordenadas originales`,
-        );
-      }
-    } catch (e) {
-      console.warn(
-        `[CAE] Error en Snap to Roads, usando coordenadas originales:`,
-        e.message,
-      );
-    }
-  }
-
-  // Calcular km_recorridos con prioridad:
-  // 1. Suma de segmentos entre puntos reales (recorrido + eventos extremos)
-  // 2. Haversine entre coords de comienzo y finalizacion (si hay eventos pero pocos puntos)
-  // 3. Haversine entre origen y destino planificados (último recurso)
-  let kmRecorridos = 0;
-  let kmCalculationMethod = "none";
-
-  if (conductorPoints.length >= 2) {
-    kmRecorridos = totalKmFromPoints(conductorPoints);
-    kmCalculationMethod = "recorrido+eventos";
-  } else if (
-    comienzoEvent &&
-    comienzoEvent.lat != null &&
-    finalizacionEvent &&
-    finalizacionEvent.lat != null
-  ) {
-    kmRecorridos = haversineKm(
-      comienzoEvent.lat,
-      comienzoEvent.lng,
-      finalizacionEvent.lat,
-      finalizacionEvent.lng,
-    );
-    kmCalculationMethod = "comienzo→finalizacion";
-    console.warn(
-      `[CAE] ⚠️ Sin puntos de recorrido suficientes para trayecto ${trayectoId}. ` +
-        `Usando distancia directa comienzo→finalizacion: ${kmRecorridos.toFixed(2)} km`,
-    );
-  } else if (trayecto.origen_lat != null && trayecto.destino_lat != null) {
-    kmRecorridos = haversineKm(
-      trayecto.origen_lat,
-      trayecto.origen_lng,
-      trayecto.destino_lat,
-      trayecto.destino_lng,
-    );
-    kmCalculationMethod = "origen→destino (planificado)";
-    console.warn(
-      `[CAE] ⚠️ Sin puntos de recorrido ni eventos de comienzo/finalizacion para trayecto ${trayectoId}. ` +
-        `Usando distancia planificada origen→destino: ${kmRecorridos.toFixed(2)} km (puede no ser real)`,
-    );
-  }
-
-  console.log(
-    `[CAE] km_recorridos calculados (${kmCalculationMethod}): ${kmRecorridos.toFixed(2)} km`,
-  );
-
-  // Advertir si hay muy pocos puntos de recorrido
-  if (filteredPoints.length < 2 && conductorPoints.length < 2) {
-    console.warn(
-      `[CAE] ⚠️ Trayecto ${trayectoId}: solo ${filteredPoints.length} punto(s) de recorrido del conductor. ` +
-        `El cálculo puede no ser preciso. Considere revisar el tracking GPS.`,
-    );
-  }
-
-  const passengerSegments = [];
-  for (const pickup of pickupEvents) {
-    const dropoff = dropoffEvents.find(
-      (d) => d.id_reserva === pickup.id_reserva,
-    );
-    passengerSegments.push({
-      id_reserva: pickup.id_reserva,
-      pickupTime: pickup.created_at,
-      dropoffTime: dropoff ? dropoff.created_at : null,
-    });
-  }
-
-  let kmWithCompany = 0;
-  let kwhGenerated = 0;
-  let eurGenerated = 0;
-
-  if (conductorPoints.length >= 2) {
-    for (let i = 1; i < conductorPoints.length; i++) {
-      const segStart = conductorPoints[i - 1].created_at;
-      const segEnd = conductorPoints[i].created_at;
-      const segKm = haversineKm(
-        conductorPoints[i - 1].lat,
-        conductorPoints[i - 1].lng,
-        conductorPoints[i].lat,
-        conductorPoints[i].lng,
-      );
-
-      const passengersOnSegment = passengerSegments.filter((seg) => {
-        const afterPickup = seg.pickupTime <= segEnd;
-        const beforeDropoff = !seg.dropoffTime || seg.dropoffTime >= segStart;
-        return afterPickup && beforeDropoff;
-      });
-
-      if (passengersOnSegment.length > 0) {
-        kmWithCompany += segKm;
-        kwhGenerated +=
-          segKm * passengersOnSegment.length * KWH_PER_PASSENGER_KM;
-        eurGenerated +=
-          segKm * passengersOnSegment.length * EUR_PER_PASSENGER_KM;
-      }
-    }
-  } else {
-    // Fallback: usar kmRecorridos (que ya prioriza comienzo→finalizacion sobre origen→destino)
-    const activePassengers = passengerSegments.filter(
-      (seg) =>
-        !seg.dropoffTime ||
-        (tripEndTime
-          ? seg.dropoffTime > tripEndTime
-          : seg.dropoffTime > trayecto.hora),
-    );
-    if (activePassengers.length > 0) {
-      kmWithCompany = kmRecorridos;
-      kwhGenerated =
-        kmRecorridos * activePassengers.length * KWH_PER_PASSENGER_KM;
-      eurGenerated =
-        kmRecorridos * activePassengers.length * EUR_PER_PASSENGER_KM;
-    }
-  }
-
-  kmRecorridos = Math.round(kmRecorridos * 100) / 100;
-  kmWithCompany = Math.round(kmWithCompany * 100) / 100;
-  kwhGenerated = Math.round(kwhGenerated * 100) / 100;
-  eurGenerated = Math.round(eurGenerated * 100) / 100;
 
   const inReviewStatus = await prisma.statusInfoCAEs.findUnique({
     where: { name: CAE_STATUS.IN_REVIEW },
@@ -373,18 +419,73 @@ async function generateInfoCAE(trayectoId) {
   await prisma.infoCAEs.updateMany({
     where: { id_trayecto: trayectoId, status_id: pendingStatus.id },
     data: {
-      km_recorridos: kmRecorridos,
-      km_with_company: kmWithCompany,
-      kwh_generated: kwhGenerated,
-      eur_generated: eurGenerated,
+      ...metrics,
       status_id: inReviewStatus?.id ?? pendingStatus.id,
     },
   });
 
   console.log(
     `[CAE] Informe calculado para trayecto ${trayectoId}: ` +
-      `${kmRecorridos} km totales, ${kmWithCompany} km acompañado, ${kwhGenerated} kWh generados, ${eurGenerated}€ generados (en revisión)`,
+      `${metrics.km_recorridos} km totales, ${metrics.km_with_company} km acompañado, ${metrics.kwh_generated} kWh generados, ${metrics.eur_generated}€ generados ` +
+      `(en revisión, validación espacial: ${metrics.spatial_validation_status})`,
   );
+}
+
+/**
+ * Recalcula las métricas CAE y su estado espacial tras un recálculo espacial de Admin
+ * cuando el CAE aún está en revisión o pendiente.
+ */
+async function recalculateCAESpatialValidation(
+  trayectoId,
+  spatialResult,
+  { prismaClient = prisma } = {},
+) {
+  const cae = await prismaClient.infoCAEs.findFirst({
+    where: { id_trayecto: trayectoId },
+    include: { StatusInfoCAEs: true },
+  });
+  if (!cae) return null;
+
+  const statusName = cae.StatusInfoCAEs?.name;
+  if (
+    statusName !== CAE_STATUS.PENDING &&
+    statusName !== CAE_STATUS.IN_REVIEW
+  ) {
+    return {
+      updated: false,
+      reason: `El CAE está en estado '${statusName}' y no se recalcula automáticamente`,
+      cae,
+    };
+  }
+
+  const trayecto = await prismaClient.trayecto.findUnique({
+    where: { id: trayectoId },
+    select: {
+      id: true,
+      conductor: true,
+      origen_lat: true,
+      origen_lng: true,
+      destino_lat: true,
+      destino_lng: true,
+      hora: true,
+    },
+  });
+  if (!trayecto) return null;
+
+  const metrics = await computeCAEMetricsFromTrayecto(
+    trayectoId,
+    trayecto,
+    spatialResult,
+    { prismaClient },
+  );
+
+  const updated = await prismaClient.infoCAEs.update({
+    where: { id: cae.id },
+    data: metrics,
+    include: { StatusInfoCAEs: true },
+  });
+
+  return { updated: true, cae: updated };
 }
 
 async function approveCAE(caeId) {
@@ -467,6 +568,8 @@ async function getCAEBalance(conductorId) {
     kwh_generated: info.kwh_generated,
     eur_generated: info.eur_generated,
     status: info.StatusInfoCAEs?.name ?? CAE_STATUS.PENDING,
+    spatial_validation_status: info.spatial_validation_status,
+    spatial_validation_notes: info.spatial_validation_notes,
     created_at: info.created_at,
     updated_at: info.updated_at,
   }));
@@ -530,6 +633,12 @@ async function listAllCAEs({ status, page = 1, limit = 50 } = {}) {
       kwh_generated: info.kwh_generated,
       eur_generated: info.eur_generated,
       status: info.StatusInfoCAEs?.name ?? CAE_STATUS.PENDING,
+      spatial_validation_status: info.spatial_validation_status,
+      spatial_validation_notes: info.spatial_validation_notes,
+      has_spatial_failure:
+        info.spatial_validation_status === SPATIAL_CAE_STATUS.WARNING ||
+        info.spatial_validation_status === SPATIAL_CAE_STATUS.FAILED ||
+        info.spatial_validation_status === SPATIAL_CAE_STATUS.NO_DATA,
       created_at: info.created_at,
       updated_at: info.updated_at,
     };
@@ -569,6 +678,8 @@ async function listCAEsByUser(userId) {
       kwh_generated: info.kwh_generated,
       eur_generated: info.eur_generated,
       status: info.StatusInfoCAEs?.name ?? CAE_STATUS.PENDING,
+      spatial_validation_status: info.spatial_validation_status,
+      spatial_validation_notes: info.spatial_validation_notes,
       created_at: info.created_at,
       updated_at: info.updated_at,
     };
@@ -726,6 +837,32 @@ async function getCAEReportData(reportId, { headers = {} } = {}) {
     reservasByTrayecto.get(r.id_trayecto).push(r);
   }
 
+  const coincidencias = await prisma.trayectoCoincidencia.findMany({
+    where: { id_trayecto: { in: trayectoIds } },
+    select: {
+      id: true,
+      id_trayecto: true,
+      pasajero_id: true,
+      id_reserva: true,
+      is_match: true,
+      status: true,
+      failure_reason: true,
+      overlap_percentage: true,
+      metros_ruta_pasajero: true,
+      metros_coincidentes: true,
+      metros_ruta_conductor: true,
+      buffer_meters_used: true,
+      min_overlap_pct_used: true,
+    },
+  });
+  const coincidenciasByTrayecto = new Map();
+  for (const c of coincidencias) {
+    if (!coincidenciasByTrayecto.has(c.id_trayecto)) {
+      coincidenciasByTrayecto.set(c.id_trayecto, []);
+    }
+    coincidenciasByTrayecto.get(c.id_trayecto).push(c);
+  }
+
   const allUserIds = new Set();
   for (const t of trayectos) {
     allUserIds.add(t.conductor);
@@ -754,6 +891,11 @@ async function getCAEReportData(reportId, { headers = {} } = {}) {
     const trayectoRecorridos = recorridosByTrayecto.get(cae.id_trayecto) || [];
     const trayectoEventos = eventosByTrayecto.get(cae.id_trayecto) || [];
     const trayectoReservas = reservasByTrayecto.get(cae.id_trayecto) || [];
+    const trayectoCoincidencias =
+      coincidenciasByTrayecto.get(cae.id_trayecto) || [];
+    const coincidenciaByUser = new Map(
+      trayectoCoincidencias.map((c) => [c.pasajero_id, c]),
+    );
 
     const conductorInfo = userMap.get(trayecto?.conductor);
     const vehicleInfo = trayecto?.vehiculo_id
@@ -771,6 +913,7 @@ async function getCAEReportData(reportId, { headers = {} } = {}) {
           e.TipoEvento?.nombre === "llegada_destino" &&
           e.id_reserva === r.id_reserva,
       );
+      const spatialMatch = coincidenciaByUser.get(r.user_id) || null;
       return {
         user_id: r.user_id,
         nombre: userInfo?.name ?? null,
@@ -781,6 +924,7 @@ async function getCAEReportData(reportId, { headers = {} } = {}) {
         inicio_lng: pickups.length > 0 ? pickups[0].lng : null,
         fin_lat: dropoffs.length > 0 ? dropoffs[0].lat : null,
         fin_lng: dropoffs.length > 0 ? dropoffs[0].lng : null,
+        spatial_match: spatialMatch,
       };
     });
 
@@ -795,6 +939,12 @@ async function getCAEReportData(reportId, { headers = {} } = {}) {
       cae_id: cae.id,
       trayecto_id: cae.id_trayecto,
       estado: cae.StatusInfoCAEs?.name ?? CAE_STATUS.PENDING,
+      spatial_validation_status: cae.spatial_validation_status,
+      spatial_validation_notes: cae.spatial_validation_notes,
+      has_spatial_failure:
+        cae.spatial_validation_status === SPATIAL_CAE_STATUS.WARNING ||
+        cae.spatial_validation_status === SPATIAL_CAE_STATUS.FAILED ||
+        cae.spatial_validation_status === SPATIAL_CAE_STATUS.NO_DATA,
       km_recorridos: cae.km_recorridos,
       km_with_company: cae.km_with_company,
       kwh_generated: cae.kwh_generated,
@@ -1013,6 +1163,8 @@ async function deleteCAEReport(reportId) {
 
 export const CAEUtils = {
   generateInfoCAE,
+  recalculateCAESpatialValidation,
+  computeCAEMetricsFromTrayecto,
   getCAEBalance,
   approveCAE,
   listAllCAEs,

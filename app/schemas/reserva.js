@@ -10,6 +10,7 @@ const reservaSchema = z.object({
   id: z.string().uuid(),
   user_id: z.string().min(1),
   trayecto_id: z.string().min(1),
+  id_organization: z.string().trim().min(1).max(36).optional().nullable(),
   status: z.enum(RESERVA_STATUS_VALUES).default(RESERVA_STATUS.PENDING),
   stripe_checkout_session_id: z.string().min(1).max(100).optional(),
   stripe_payment_intent_id: z.string().min(1).max(100).optional(),

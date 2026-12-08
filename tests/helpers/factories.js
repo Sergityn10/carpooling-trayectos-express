@@ -52,6 +52,7 @@ export async function createTrayectoFactory(overrides = {}) {
     destino_lng: destinoLng,
     status: overrides.status || "programado",
     evento_id: overrides.evento_id || null,
+    id_organization: overrides.id_organization || null,
     Tramos: {
       create: tramos.map((t, i) => ({
         lat: t.lat,
@@ -105,6 +106,7 @@ export async function createReservaFactory(trayectoId, userId, overrides = {}) {
       status: overrides.status || "pending",
       stripe_checkout_session_id: overrides.stripe_checkout_session_id || null,
       stripe_payment_intent_id: overrides.stripe_payment_intent_id || null,
+      id_organization: overrides.id_organization || null,
       trip_outcome: overrides.trip_outcome || "pending",
     },
   });

@@ -193,7 +193,7 @@ async function addReserva(req, res) {
       .send({ status: "Error", message: JSON.parse(validation.error.message) });
   }
 
-  const { trayecto_id, user_id } = validation.data;
+  const { trayecto_id, user_id, id_organization } = validation.data;
   const { return_url } = req.body;
   const frontend_url = process.env.FRONTEND_URL;
   const userId = req.user.userId;
@@ -249,6 +249,7 @@ async function addReserva(req, res) {
     user_id: userId,
     trayecto_id,
     status: isFree ? RESERVA_STATUS.COMPLETED : RESERVA_STATUS.PENDING,
+    id_organization: id_organization ?? null,
   };
   let disponible = trayecto.disponible;
   console.log("Disponibilidad del trayecto:", disponible);
@@ -272,6 +273,7 @@ async function addReserva(req, res) {
         user_id: userId,
         id_trayecto: trayecto_id,
         status: reserva.status,
+        id_organization: id_organization ?? null,
       },
     });
     // Decrementar disponible al crear la reserva
@@ -324,6 +326,13 @@ async function addReserva(req, res) {
         });
         reserva.status = RESERVA_STATUS.PENDING;
       }
+      if (id_organization) {
+        await prisma.reserva.update({
+          where: { id_reserva: reservaId },
+          data: { id_organization },
+        });
+        reserva.id_organization = id_organization;
+      }
     } else {
       return res
         .status(500)
@@ -353,6 +362,7 @@ async function addReserva(req, res) {
       conductor_id: String(trayecto.conductor),
       status: RESERVA_STATUS.COMPLETED,
       is_free: true,
+      id_organization: id_organization ?? null,
     });
   } else {
     try {
@@ -1274,7 +1284,7 @@ async function actualizarStatusReserva(req, res) {
 }
 
 async function reservaQR(req, res) {
-  const { trayecto_id, lat, lng } = req.body;
+  const { trayecto_id, lat, lng, id_organization } = req.body;
   const userId = req.user?.userId;
 
   if (!userId) {
@@ -1350,6 +1360,7 @@ async function reservaQR(req, res) {
             where: { id_reserva: reservaId },
             data: {
               status: reservaStatus,
+              ...(id_organization ? { id_organization } : {}),
             },
           });
         } else {
@@ -1363,6 +1374,7 @@ async function reservaQR(req, res) {
             user_id: userId,
             id_trayecto: trayecto_id,
             status: reservaStatus,
+            id_organization: id_organization ?? null,
           },
         });
       }
