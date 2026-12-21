@@ -110,6 +110,38 @@ function getAuthHeaders(req) {
   return { token, headers };
 }
 
+// ---------------------------------------------------------------------------
+// Eventos privados
+// ---------------------------------------------------------------------------
+
+/** Filtro para búsquedas generales: nunca muestran trayectos de eventos privados. */
+const SOLO_EVENTOS_PUBLICOS = Object.freeze({ evento_privado: false });
+
+function esEventoPrivado(eventoInfo) {
+  const ev = eventoInfo?.event ?? eventoInfo;
+  return ev?.visibility === "PRIVATE";
+}
+
+/**
+ * ¿Puede el solicitante ver los trayectos de un evento?
+ * Si el evento no tiene trayectos privados, sí (no se consulta al servicio de usuarios).
+ * Si los tiene, se pide el evento a carpooling-user con el token del usuario: solo
+ * responde si es participante, la organización dueña o admin.
+ */
+async function puedeVerTrayectosDeEvento(eventoId, req) {
+  if (!eventoId) return true;
+  const hayPrivados = await prisma.trayecto.findFirst({
+    where: { evento_id: String(eventoId), evento_privado: true },
+    select: { id: true },
+  });
+  if (!hayPrivados) return true;
+
+  const { token, headers } = getAuthHeaders(req);
+  if (!token) return false;
+  const eventoInfo = await UsersAPI.fetchEventoInfo(eventoId, { headers });
+  return Boolean(eventoInfo);
+}
+
 async function hasUserRatedTrayecto(userId, trayectoId) {
   if (!userId || !trayectoId) return false;
   const comment = await prisma.comment.findFirst({
@@ -162,6 +194,7 @@ async function getTrayectos(req, res) {
     const { page, limit, offset } = PaginationUtils.parsePaginationParams(req);
     const where = {
       status: { notIn: TRAYECTO_INACTIVE_STATUSES },
+      ...SOLO_EVENTOS_PUBLICOS,
     };
 
     const trayectos = await prisma.trayecto.findMany({
@@ -271,6 +304,17 @@ async function obtenerTrayectosEnViewport(req, res) {
       req.query?.userId ||
       req.headers?.["x-user-id"];
 
+    // Trayectos de eventos privados: solo al filtrar por ese evento y con acceso a él
+    const eventoAccesible = targetEventoId
+      ? await puedeVerTrayectosDeEvento(targetEventoId, req)
+      : false;
+    if (targetEventoId && !eventoAccesible) {
+      return res.status(404).send({
+        status: "Error",
+        message: "Evento no encontrado",
+      });
+    }
+
     const { globalSpatialIndex } =
       await import("../services/routing/spatial-index.js");
 
@@ -306,6 +350,9 @@ async function obtenerTrayectosEnViewport(req, res) {
         bboxWhere.evento_id = targetEventoId;
       } else if (targetHasEvent) {
         bboxWhere.evento_id = { not: null };
+      }
+      if (!eventoAccesible) {
+        Object.assign(bboxWhere, SOLO_EVENTOS_PUBLICOS);
       }
       if (targetFecha) {
         const startOfDay = new Date(`${targetFecha}T00:00:00.000Z`);
@@ -348,6 +395,9 @@ async function obtenerTrayectosEnViewport(req, res) {
       where.evento_id = targetEventoId;
     } else if (targetHasEvent) {
       where.evento_id = { not: null };
+    }
+    if (!eventoAccesible) {
+      Object.assign(where, SOLO_EVENTOS_PUBLICOS);
     }
     if (targetFecha) {
       const startOfDay = new Date(`${targetFecha}T00:00:00.000Z`);
@@ -540,6 +590,25 @@ async function crearTrayecto(req, res) {
   console.log(
     `[crearTrayecto] Conductor ${conductor} crea trayecto: ${origen} -> ${destino} | ${fecha} ${hora} | plazas=${plazas}`,
   );
+
+  // Privacidad del evento asociado. crearTrayectoEvento ya la resolvió; si el trayecto
+  // llega por la ruta genérica con evento_id, se verifica aquí (y que el usuario tenga acceso).
+  let eventoPrivado = false;
+  if (evento_id) {
+    if (typeof req.eventoPrivado === "boolean") {
+      eventoPrivado = req.eventoPrivado;
+    } else {
+      const { headers } = getAuthHeaders(req);
+      const eventoInfo = await UsersAPI.fetchEventoInfo(evento_id, { headers });
+      if (!eventoInfo) {
+        return res.status(404).send({
+          status: "Error",
+          message: "No se pudo obtener la información del evento",
+        });
+      }
+      eventoPrivado = esEventoPrivado(eventoInfo);
+    }
+  }
   if (!disponible) {
     disponible = plazas;
     console.log(
@@ -790,6 +859,7 @@ async function crearTrayecto(req, res) {
         overview_polyline: overviewPolyline,
         routeIndex,
         evento_id: evento_id ?? null,
+        evento_privado: eventoPrivado,
         id_organization: id_organization ?? null,
       },
     });
@@ -1049,7 +1119,10 @@ async function obtenerTrayectos(req, res) {
     req.query?.userId ||
     req.headers?.["x-user-id"];
 
-  const where = { status: { notIn: TRAYECTO_INACTIVE_STATUSES } };
+  const where = {
+    status: { notIn: TRAYECTO_INACTIVE_STATUSES },
+    ...SOLO_EVENTOS_PUBLICOS,
+  };
   if (currentUserId) {
     where.conductor = { not: String(currentUserId) };
   }
@@ -1207,7 +1280,10 @@ async function obtenerTrayectosPorConductor(req, res) {
       conductor: id,
       ...(isOwnerOrAdmin
         ? {}
-        : { status: { notIn: TRAYECTO_INACTIVE_STATUSES } }),
+        : {
+            status: { notIn: TRAYECTO_INACTIVE_STATUSES },
+            ...SOLO_EVENTOS_PUBLICOS,
+          }),
     };
 
     const rows = await prisma.trayecto.findMany({
@@ -2167,6 +2243,7 @@ async function buscarTrayectos(req, res) {
       const dbCandidatesWhere = {
         disponible: { gte: seats },
         status: { in: ["programado", "en curso"] },
+        ...SOLO_EVENTOS_PUBLICOS,
         hora: {
           gte: new Date(`${fecha}T00:00:00.000Z`),
           lte: new Date(`${fecha}T23:59:59.999Z`),
@@ -2263,6 +2340,7 @@ async function buscarTrayectos(req, res) {
       id: { in: candidateIds },
       disponible: { gte: seats },
       status: { in: ["programado", "en curso"] },
+      ...SOLO_EVENTOS_PUBLICOS,
       hora: {
         gte: new Date(`${fecha}T00:00:00.000Z`),
         lte: new Date(`${fecha}T23:59:59.999Z`),
@@ -2606,6 +2684,7 @@ async function crearTrayectoEvento(req, res) {
     });
   }
   eventoInfo = eventoInfo.event;
+  req.eventoPrivado = esEventoPrivado(eventoInfo);
 
   if (eventoInfo.latitude == null || eventoInfo.longitude == null) {
     return res.status(400).send({
@@ -2642,6 +2721,13 @@ async function obtenerTrayectosPorEvento(req, res) {
     return res.status(400).send({
       status: "Error",
       message: "eventoId es obligatorio",
+    });
+  }
+
+  if (!(await puedeVerTrayectosDeEvento(eventoId, req))) {
+    return res.status(404).send({
+      status: "Error",
+      message: "Evento no encontrado",
     });
   }
 
@@ -2747,6 +2833,13 @@ async function buscarTrayectosPorEvento(req, res) {
     return res.status(400).send({
       status: "Error",
       message: "eventoId es obligatorio",
+    });
+  }
+
+  if (!(await puedeVerTrayectosDeEvento(eventoId, req))) {
+    return res.status(404).send({
+      status: "Error",
+      message: "Evento no encontrado",
     });
   }
 

@@ -26,6 +26,8 @@ model Trayecto {
   overview_polyline String? @db.MediumText
   notified_15min Int     @default(0)
   evento_id     String?  @db.VarChar(36)
+  // true si el evento asociado es privado: el trayecto no aparece en búsquedas generales
+  evento_privado Boolean @default(false)
   id_organization String? @db.VarChar(36)
   created_at    DateTime @default(now())
   updated_at    DateTime @default(now()) @updatedAt
@@ -38,6 +40,7 @@ model Trayecto {
   @@index([hora], name: "idx_trayectos_hora")
   @@index([conductor], name: "idx_trayectos_conductor")
   @@index([evento_id], name: "idx_trayectos_evento_id")
+  @@index([evento_privado], name: "idx_trayectos_evento_privado")
   @@index([id_organization], name: "idx_trayectos_organization")
 
   @@map("trayectos")

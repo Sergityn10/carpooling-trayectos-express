@@ -733,6 +733,24 @@ async function handlePlatformEventDeleted(data) {
   );
 }
 
+/**
+ * Cambio de visibilidad de un evento de organización (público <-> privado):
+ * sincroniza el flag evento_privado de sus trayectos para que las búsquedas
+ * generales los incluyan o los oculten.
+ */
+async function handleEnterpriseServiceEventUpdated(data) {
+  const { service_event_id: eventoId, visibility } = data ?? {};
+  if (!eventoId || (visibility !== "PUBLIC" && visibility !== "PRIVATE")) return;
+
+  const result = await prisma.trayecto.updateMany({
+    where: { evento_id: String(eventoId) },
+    data: { evento_privado: visibility === "PRIVATE" },
+  });
+  console.log(
+    `[EventConsumer] enterprise_service_event.updated: ${result.count} trayectos del evento ${eventoId} marcados como ${visibility}`,
+  );
+}
+
 const EVENT_HANDLERS = {
   "user.deleted": handleUserDeleted,
   "user.updated": handleUserUpdated,
@@ -744,6 +762,7 @@ const EVENT_HANDLERS = {
   "payment_intent.canceled": handlePaymentIntentCanceled,
   "checkout_session.expired": handleCheckoutSessionExpired,
   "platform_event.deleted": handlePlatformEventDeleted,
+  "enterprise_service_event.updated": handleEnterpriseServiceEventUpdated,
 };
 
 async function handleEvent(routingKey, message) {
@@ -791,6 +810,7 @@ const BIND_PATTERNS = [
   "payment_intent.canceled",
   "checkout_session.expired",
   "platform_event.deleted",
+  "enterprise_service_event.updated",
 ];
 
 export const EventConsumer = {

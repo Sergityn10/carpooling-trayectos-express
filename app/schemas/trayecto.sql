@@ -62,3 +62,14 @@ CREATE INDEX idx_trayectos_destino_coords ON trayectos(destino_lat, destino_lng)
 CREATE INDEX idx_trayectos_hora ON trayectos(hora);
 CREATE INDEX idx_trayectos_evento_id ON trayectos(evento_id);
 
+
+-- Trayectos de eventos privados (no aparecen en búsquedas generales).
+-- En Docker lo aplica `prisma db push`; este bloque es para aplicar a mano.
+SET @exists := (SELECT COUNT(*) FROM INFORMATION_SCHEMA.COLUMNS
+  WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'trayectos' AND COLUMN_NAME = 'evento_privado');
+SET @sql := IF(@exists = 0, 'ALTER TABLE `trayectos` ADD COLUMN `evento_privado` BOOLEAN NOT NULL DEFAULT FALSE', 'SELECT 1');
+PREPARE stmt FROM @sql; EXECUTE stmt; DEALLOCATE PREPARE stmt;
+SET @exists := (SELECT COUNT(*) FROM INFORMATION_SCHEMA.STATISTICS
+  WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'trayectos' AND INDEX_NAME = 'idx_trayectos_evento_privado');
+SET @sql := IF(@exists = 0, 'ALTER TABLE `trayectos` ADD INDEX `idx_trayectos_evento_privado` (`evento_privado`)', 'SELECT 1');
+PREPARE stmt FROM @sql; EXECUTE stmt; DEALLOCATE PREPARE stmt;
