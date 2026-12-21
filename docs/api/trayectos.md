@@ -27,6 +27,30 @@ Endpoints para gestionar trayectos (viajes compartidos).
 | `created_at`  | DateTime | Fecha de creación                              |
 | `updated_at`  | DateTime | Fecha de última actualización                  |
 
+## Modo invitado (sin sesión)
+
+Un invitado es una petición **sin cabecera `Authorization` ni cookie `access_token`**. Solo puede consultar información de trayectos: nunca recibe datos personales.
+
+**Endpoints accesibles sin sesión** (middleware `guestPublicView`):
+
+| Endpoint | Qué recibe el invitado |
+|---|---|
+| `GET /api/trayecto/viewport` | Trayectos del mapa sin datos del conductor |
+| `GET /api/trayecto/search` | Resultados sin datos del conductor |
+| `GET /api/trayecto/:id` | Detalle sin conductor, foto, preferencias ni `valorado` |
+| `GET /api/trayecto/:id/completo` | Detalle y ruta con `pasajeros`, `eventos` y `comentarios` vacíos |
+| `GET /api/trayecto/evento/:eventoId` | Trayectos del evento sin datos del conductor |
+| `GET /api/trayecto/evento/:eventoId/cerca` | Ídem, filtrados por distancia |
+
+Campos que se eliminan siempre para un invitado (en cualquier nivel de la respuesta): `conductor`, `conductor_id`, `conductor_nombre`, `conductor_email`, `img_perfil`, `avatar`, `email`, `user_id`, `user_id_commentator`, `user_id_trayect`, `id_reserva`, `vehiculo_id`, `precio_conductor`, `id_organization`, `driverPreferences`, `valorado`, `notified_15min`.
+
+El resto de endpoints exige sesión, incluidos los que solo contienen datos de personas: `GET /api/trayecto/conductor/:id`, `GET /api/reserva/profile/:userId` y `GET /api/comments/*`.
+
+**Errores de autenticación:**
+
+- `401 { code: "AUTH_REQUIRED" }` — la petición no traía sesión. En modo invitado es lo esperado: el cliente debe mostrar el aviso de registro, no cerrar sesión.
+- `401 { code: "TOKEN_INVALID" }` — había sesión pero el token es inválido o ha caducado: el cliente debe intentar el refresh.
+
 ## Endpoints
 
 ### Listar todos los trayectos
@@ -600,6 +624,56 @@ GET /api/trayecto/:id/estado
 
 ---
 
+### Obtener precio recomendado
+
+```
+GET /api/trayecto/precio-recomendado
+```
+
+**Autenticación:** Requerida
+
+**Descripción:** Calcula el rango de precio por plaza que acepta `POST /api/trayecto`. El máximo combina un tope técnico (`PRICE_EUR_KM_MAX`) con el **tope legal**: `precio × plazas ≤ coste estimado del trayecto` (combustible al precio medio del gasóleo de la provincia de origen + desgaste). Así el conductor solo comparte gastos, sin ánimo de lucro (Ley 9/2025 de Movilidad Sostenible, art. 101 LOTT).
+
+**Query params:**
+
+| Parámetro | Tipo | Requerido | Descripción |
+|-----------|------|-----------|-------------|
+| `origen_lat`, `origen_lng` | number | Sí | Coordenadas de origen |
+| `destino_lat`, `destino_lng` | number | Sí | Coordenadas de destino |
+| `plazas` | int (1-7) | No (1) | Plazas ofertadas |
+| `routeIndex` | int | No (0) | Ruta alternativa de Directions |
+
+**Respuesta 200:**
+
+```json
+{
+  "status": "Success",
+  "data": {
+    "distanceKm": 355.2,
+    "plazas": 3,
+    "coste": {
+      "precioLitro": 1.42,
+      "consumoL100km": 6.5,
+      "combustible": 32.78,
+      "desgaste": 17.76,
+      "total": 50.54,
+      "fuentePrecioCombustible": "provincia",
+      "provincia": "Madrid"
+    },
+    "min": 10.66,
+    "recomendado": 16.84,
+    "max": 16.84,
+    "maxLegalPorPlaza": 16.84,
+    "limitadoPorLey": true,
+    "fuenteDistancia": "directions"
+  }
+}
+```
+
+`fuentePrecioCombustible` es `fallback` si no se pudo consultar el precio de la provincia (se usa `FUEL_PRICE_FALLBACK_EUR_L`). `fuenteDistancia` es `haversine` si Directions falló.
+
+---
+
 ### Crear trayecto
 
 ```
@@ -634,7 +708,8 @@ POST /api/trayecto
 **Notas:**
 - Si `conductor` no se envía, se usa el ID del usuario autenticado.
 - Si `disponible` no se envía, se usa el valor de `plazas`.
-- Si `precio` es `0`, se calcula automáticamente según el precio del gasoil de la provincia.
+- Si `precio` es `0`, el viaje es gratuito y no se verifica.
+- Si `precio > 0`, debe estar dentro del rango legal por plaza (ver `GET /api/trayecto/precio-recomendado`). Fuera de rango → `400` con `message` y `rango`.
 - Si la hora está a menos de 2 minutos de ahora, el estado inicial es `en curso`; si no, `programado`.
 - Se crea automáticamente un chat asociado al trayecto en el microservicio de mensajes.
 

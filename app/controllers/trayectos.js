@@ -19,6 +19,7 @@ import { ReservaController } from "./reserva.js";
 import { PaginationUtils } from "../utils/pagination.js";
 import { RoutingEngine } from "../services/routing/routing-engine.js";
 import { RouteGeometryService } from "../services/routing/geometry-service.js";
+import { PricingService } from "../services/pricing/pricing-service.js";
 import {
   trayectoEmitter,
   TRAYECTO_DOMAIN_EVENTS,
@@ -31,12 +32,6 @@ const USUARIOS_URL = process.env.USUARIOS_URL;
 
 const SEARCH_DISTANCE_KM = 0.2; // 200 metros = 0.2 km
 const EARTH_RADIUS_KM = 6371;
-
-const EUR_PER_KM_TRAYECTO = parseFloat(
-  process.env.EUR_PER_KM_TRAYECTO || "0.22",
-);
-const EUR_PER_KM_MIN = 0.06;
-const EUR_PER_KM_MAX = 0.08;
 
 const STRIPE_PERCENT = parseFloat(process.env.STRIPE_PERCENT || "0.015");
 const STRIPE_FIXED_FEE = parseFloat(process.env.STRIPE_FIXED_FEE || "0.25");
@@ -69,6 +64,31 @@ function haversineKm(lat1, lng1, lat2, lng2) {
     Math.cos(toRad(lat1)) * Math.cos(toRad(lat2)) * Math.sin(dLng / 2) ** 2;
   const c = 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
   return EARTH_RADIUS_KM * c;
+}
+
+/**
+ * Distancia real por carretera (Directions) con fallback a haversine.
+ */
+async function obtenerDistanciaKm(lat1, lng1, lat2, lng2, routeIndex = 0) {
+  try {
+    const route = await GoogleMapsProvider.getDirections(
+      `${lat1},${lng1}`,
+      `${lat2},${lng2}`,
+      routeIndex,
+    );
+    if (route?.distanceKm != null) {
+      return { distanceKm: route.distanceKm, fuente: "directions" };
+    }
+  } catch (e) {
+    console.error(
+      "[pricing] Error obteniendo ruta de Directions:",
+      e?.message ?? e,
+    );
+  }
+  return {
+    distanceKm: haversineKm(lat1, lng1, lat2, lng2),
+    fuente: "haversine",
+  };
 }
 
 function getAuthHeaders(req) {
@@ -350,7 +370,9 @@ async function obtenerTrayectosEnViewport(req, res) {
 
     if (currentUserId) {
       trayectos = trayectos.filter(
-        (t) => String(t.conductor).toLowerCase() !== String(currentUserId).toLowerCase(),
+        (t) =>
+          String(t.conductor).toLowerCase() !==
+          String(currentUserId).toLowerCase(),
       );
     }
 
@@ -681,36 +703,31 @@ async function crearTrayecto(req, res) {
         routeDistanceKm != null ? "(Directions)" : "(haversine fallback)",
       );
 
-      const eurPerKm = Math.min(
-        Math.max(EUR_PER_KM_TRAYECTO, EUR_PER_KM_MIN),
-        EUR_PER_KM_MAX,
-      );
-
-      const precioMinEsperado =
-        Math.round(distanceKm * EUR_PER_KM_MIN * 100) / 100;
-      const precioMaxEsperado =
-        Math.round(distanceKm * EUR_PER_KM_MAX * 100) / 100;
+      const rango = await PricingService.calcularRangoPrecioTrayecto({
+        distanceKm,
+        plazas,
+        provincia: provinceForPricing,
+      });
 
       console.log(
         "[crearTrayecto] Verificando precio del conductor:",
         precio,
         "€ | Rango aceptable:",
-        precioMinEsperado,
+        rango.min,
         "-",
-        precioMaxEsperado,
-        "€ (",
-        distanceKm.toFixed(2),
-        "km ×",
-        EUR_PER_KM_MIN,
-        "-",
-        EUR_PER_KM_MAX,
-        "€/km)",
+        rango.max,
+        "€ | Coste estimado trayecto:",
+        rango.coste.total,
+        "€ | plazas:",
+        plazas,
       );
 
-      if (precio < precioMinEsperado || precio > precioMaxEsperado) {
+      const errorPrecio = PricingService.validarPrecio(precio, rango);
+      if (errorPrecio) {
         return res.status(400).send({
           status: "Error",
-          message: `El precio ${precio}€ no es válido para un trayecto de ${distanceKm.toFixed(2)} km. Precio aceptable entre ${precioMinEsperado}€ y ${precioMaxEsperado}€ (basado en ${EUR_PER_KM_MIN}€- ${EUR_PER_KM_MAX}€/km).`,
+          message: errorPrecio,
+          rango,
         });
       }
 
@@ -1043,7 +1060,9 @@ async function obtenerTrayectos(req, res) {
 
   if (currentUserId) {
     rows = rows.filter(
-      (t) => String(t.conductor).toLowerCase() !== String(currentUserId).toLowerCase(),
+      (t) =>
+        String(t.conductor).toLowerCase() !==
+        String(currentUserId).toLowerCase(),
     );
   }
 
@@ -1059,24 +1078,14 @@ async function obtenerTrayectos(req, res) {
     rows.map((t) => t.id),
   );
 
-  const vehicleIds = [
-    ...new Set(rows.map((t) => t.vehiculo_id).filter(Boolean)),
-  ];
-  const vehicleResults = await Promise.all(
-    vehicleIds.map(async (vid) => {
-      const info = await UsersAPI.fetchVehicleInfo(vid);
-      return [vid, info];
-    }),
-  );
-  const vehicleMap = new Map(vehicleResults.filter(([, v]) => v));
-
+  // Privacidad (RGPD): no se adjuntan datos del vehículo (matrícula, marca, modelo...) en
+  // respuestas públicas. El conductor consulta su coche en GET /api/cars/:id (solo propietario).
   const data = rows.map((t) => {
     const user = usersMap.get(t.conductor);
     return {
       ...t,
       conductor: user?.name || "Desconocido",
       conductor_id: t.conductor,
-      vehiculo: vehicleMap.get(t.vehiculo_id) || null,
       img_perfil: user?.img_perfil || null,
       valorado: ratedIds.has(String(t.id)),
     };
@@ -1123,7 +1132,7 @@ async function obtenerTrayectoPorId(req, res) {
   const conductorName = conductorInfo?.name || "Desconocido";
   const imgPerfil = conductorInfo?.img_perfil;
 
-  const vehicleInfo = await UsersAPI.fetchVehicleInfo(trayecto.vehiculo_id);
+  // Privacidad (RGPD): no se adjuntan datos del vehículo en esta respuesta pública (tryAuthenticate).
 
   const fechaHora = new Date(trayecto.hora).toISOString();
   const fecha = fechaHora.split("T")[0];
@@ -1175,7 +1184,6 @@ async function obtenerTrayectoPorId(req, res) {
     ...trayecto,
     conductor: conductorName,
     conductor_id: trayecto.conductor,
-    vehiculo: vehicleInfo,
     hora: fechaHora,
     fecha,
     img_perfil: imgPerfil,
@@ -1738,7 +1746,10 @@ async function actualizarTrayecto(req, res) {
       .send({ status: "Error", message: "Trayecto no encontrado" });
   }
 
-  if (String(existing.conductor) !== String(authUserId) && userRole !== "admin") {
+  if (
+    String(existing.conductor) !== String(authUserId) &&
+    userRole !== "admin"
+  ) {
     return res.status(403).send({
       status: "Error",
       message: "No tienes permiso para actualizar este trayecto",
@@ -1833,7 +1844,10 @@ async function patchTrayecto(req, res) {
       .send({ status: "Error", message: "Trayecto no encontrado" });
   }
 
-  if (String(original.conductor) !== String(authUserId) && userRole !== "admin") {
+  if (
+    String(original.conductor) !== String(authUserId) &&
+    userRole !== "admin"
+  ) {
     return res.status(403).send({
       status: "Error",
       message: "No tienes permiso para modificar este trayecto",
@@ -1900,41 +1914,49 @@ async function patchTrayecto(req, res) {
     const lng2 = updateData.destino_lng ?? original.destino_lng;
 
     if (lat1 != null && lng1 != null && lat2 != null && lng2 != null) {
-      // Usar distancia real de Directions; fallback a haversine
-      let distanceKm = null;
+      const { distanceKm } = await obtenerDistanciaKm(
+        lat1,
+        lng1,
+        lat2,
+        lng2,
+        routeIndex,
+      );
+
+      let provincia = null;
       try {
-        const route = await GoogleMapsProvider.getDirections(
-          `${lat1},${lng1}`,
-          `${lat2},${lng2}`,
-          routeIndex,
-        );
-        distanceKm = route.distanceKm;
+        provincia = (
+          await GoogleMapsProvider.reverseGeocodeAddressDetails(lat1, lng1)
+        ).province;
       } catch (e) {
-        console.error(
-          "[updateTrayecto] Error obteniendo ruta de Directions:",
+        console.warn(
+          "[updateTrayecto] No se pudo obtener la provincia del origen:",
           e?.message ?? e,
         );
       }
-      if (distanceKm == null) {
-        distanceKm = haversineKm(lat1, lng1, lat2, lng2);
-      }
 
-      const precioMinEsperado =
-        Math.round(distanceKm * EUR_PER_KM_MIN * 100) / 100;
-      const precioMaxEsperado =
-        Math.round(distanceKm * EUR_PER_KM_MAX * 100) / 100;
+      const rango = await PricingService.calcularRangoPrecioTrayecto({
+        distanceKm,
+        plazas,
+        provincia,
+      });
 
-      if (precio < precioMinEsperado || precio > precioMaxEsperado) {
+      const errorPrecio = PricingService.validarPrecio(precio, rango);
+      if (errorPrecio) {
         return res.status(400).send({
           status: "Error",
-          message: `El precio ${precio}€ no es válido para un trayecto de ${distanceKm.toFixed(2)} km. Precio aceptable entre ${precioMinEsperado}€ y ${precioMaxEsperado}€ (basado en ${EUR_PER_KM_MIN}€- ${EUR_PER_KM_MAX}€/km).`,
+          message: errorPrecio,
+          rango,
         });
       }
 
       updateData.precio_conductor = precio;
       updateData.precio = await cotizarPrecio(precio);
     } else {
-      updateData.precio = precio;
+      return res.status(400).send({
+        status: "Error",
+        message:
+          "No se pudo verificar el precio: el trayecto no tiene coordenadas de origen/destino",
+      });
     }
   }
 
@@ -1996,7 +2018,10 @@ async function eliminarTrayecto(req, res) {
       .send({ status: "Error", message: "Trayecto no encontrado" });
   }
 
-  if (String(existing.conductor) !== String(authUserId) && userRole !== "admin") {
+  if (
+    String(existing.conductor) !== String(authUserId) &&
+    userRole !== "admin"
+  ) {
     return res.status(403).send({
       status: "Error",
       message: "No tienes permiso para eliminar este trayecto",
@@ -2259,7 +2284,9 @@ async function buscarTrayectos(req, res) {
 
     if (currentUserId) {
       candidateTrayectos = candidateTrayectos.filter(
-        (t) => String(t.conductor).toLowerCase() !== String(currentUserId).toLowerCase(),
+        (t) =>
+          String(t.conductor).toLowerCase() !==
+          String(currentUserId).toLowerCase(),
       );
     }
 
@@ -2367,10 +2394,11 @@ async function buscarTrayectos(req, res) {
       },
     });
   } catch (error) {
-    console.error("Error en buscarTrayectos:", error);
+    console.error("Error en buscarTrayectos:", error?.message ?? error);
     return res.status(500).send({
       status: "Error",
       message: "Error buscando trayectos",
+      error: error?.message ?? String(error),
     });
   }
 }
@@ -2422,7 +2450,10 @@ async function updateLatLongById(req, res) {
       .send({ status: "Error", message: "Trayecto no encontrado" });
   }
 
-  if (String(trayecto.conductor) !== String(authUserId) && userRole !== "admin") {
+  if (
+    String(trayecto.conductor) !== String(authUserId) &&
+    userRole !== "admin"
+  ) {
     return res.status(403).send({
       status: "Error",
       message: "No tienes permiso para actualizar este trayecto",
@@ -2445,7 +2476,6 @@ async function updateLatLongById(req, res) {
 
   return res.sendStatus(204);
 }
-
 
 async function obtenerTrayectoCompleto(req, res) {
   const { id } = req.params;
@@ -2652,7 +2682,9 @@ async function obtenerTrayectosPorEvento(req, res) {
 
     if (currentUserId) {
       rows = rows.filter(
-        (t) => String(t.conductor).toLowerCase() !== String(currentUserId).toLowerCase(),
+        (t) =>
+          String(t.conductor).toLowerCase() !==
+          String(currentUserId).toLowerCase(),
       );
     }
 
@@ -2802,7 +2834,9 @@ async function buscarTrayectosPorEvento(req, res) {
 
     if (currentUserId) {
       rows = rows.filter(
-        (t) => String(t.conductor).toLowerCase() !== String(currentUserId).toLowerCase(),
+        (t) =>
+          String(t.conductor).toLowerCase() !==
+          String(currentUserId).toLowerCase(),
       );
     }
 
@@ -3095,8 +3129,15 @@ async function obtenerEstadoTrayectoPasajero(req, res) {
 async function adminGetAllTrayectos(req, res) {
   try {
     const { page, limit, offset } = PaginationUtils.parsePaginationParams(req);
-    const { status, conductor, evento_id, id_organization, fechaDesde, fechaHasta, search } =
-      req.query;
+    const {
+      status,
+      conductor,
+      evento_id,
+      id_organization,
+      fechaDesde,
+      fechaHasta,
+      search,
+    } = req.query;
 
     const where = {};
 
@@ -3402,7 +3443,90 @@ async function getSearchHistory(req, res) {
   }
 }
 
+/**
+ * GET /api/trayecto/precio-recomendado
+ * Devuelve el rango de precio por plaza (min, recomendado, max) y el coste
+ * estimado del trayecto, para mostrarlo al conductor antes de publicar.
+ */
+async function obtenerPrecioRecomendado(req, res) {
+  const num = (v) => (v === undefined || v === "" ? NaN : Number(v));
+  const origenLat = num(req.query.origen_lat);
+  const origenLng = num(req.query.origen_lng);
+  const destinoLat = num(req.query.destino_lat);
+  const destinoLng = num(req.query.destino_lng);
+  const plazas = req.query.plazas === undefined ? 1 : num(req.query.plazas);
+  const routeIndex =
+    req.query.routeIndex === undefined ? 0 : num(req.query.routeIndex);
+
+  const coordsValidas =
+    Math.abs(origenLat) <= 90 &&
+    Math.abs(destinoLat) <= 90 &&
+    Math.abs(origenLng) <= 180 &&
+    Math.abs(destinoLng) <= 180;
+  if (!coordsValidas) {
+    return res.status(400).send({
+      status: "Error",
+      message:
+        "origen_lat, origen_lng, destino_lat y destino_lng son obligatorios y deben ser coordenadas válidas",
+    });
+  }
+  if (!Number.isInteger(plazas) || plazas < 1 || plazas > 7) {
+    return res
+      .status(400)
+      .send({
+        status: "Error",
+        message: "plazas debe ser un entero entre 1 y 7",
+      });
+  }
+  if (!Number.isInteger(routeIndex) || routeIndex < 0) {
+    return res
+      .status(400)
+      .send({ status: "Error", message: "routeIndex debe ser un entero >= 0" });
+  }
+
+  try {
+    const { distanceKm, fuente } = await obtenerDistanciaKm(
+      origenLat,
+      origenLng,
+      destinoLat,
+      destinoLng,
+      routeIndex,
+    );
+
+    let provincia = null;
+    try {
+      provincia = (
+        await GoogleMapsProvider.reverseGeocodeAddressDetails(
+          origenLat,
+          origenLng,
+        )
+      ).province;
+    } catch (e) {
+      console.warn(
+        "[precioRecomendado] No se pudo obtener la provincia:",
+        e?.message ?? e,
+      );
+    }
+
+    const rango = await PricingService.calcularRangoPrecioTrayecto({
+      distanceKm,
+      plazas,
+      provincia,
+    });
+    rango.fuenteDistancia = fuente;
+
+    return res.status(200).send({ status: "Success", data: rango });
+  } catch (error) {
+    console.error("[precioRecomendado] Error:", error);
+    return res.status(502).send({
+      status: "Error",
+      message: "No se pudo calcular el precio recomendado",
+    });
+  }
+}
+
 export const TrayectosController = {
+  obtenerPrecioRecomendado,
   crearTrayecto,
   crearTrayectoEvento,
   obtenerTrayectos: getTrayectos,

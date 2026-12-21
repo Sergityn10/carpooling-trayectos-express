@@ -230,14 +230,19 @@ POST /api/trayecto
 
 **Autenticación:** Requerida (`authenticate`)
 
-**Descripción:** Crea un nuevo trayecto. Geocodifica origen y destino con Google Maps, **verifica** que el precio establecido por el conductor esté dentro del rango aceptable según la distancia (fórmula haversine × €/km), añade comisión de plataforma (15%) y tarifas de Stripe usando la fórmula `T = (P + S_f) / (1 - S_% - comisión)`, genera los **tramos** (pasos de la ruta) mediante Google Maps Directions y los guarda en la tabla `tramos`, y crea un chat asociado al trayecto en el microservicio de mensajes.
+**Descripción:** Crea un nuevo trayecto. Geocodifica origen y destino con Google Maps, **verifica** que el precio establecido por el conductor esté dentro del rango aceptable según la distancia por carretera (Directions, con fallback haversine) y el coste estimado del trayecto, añade comisión de plataforma (15%) y tarifas de Stripe usando la fórmula `T = (P + S_f) / (1 - S_% - comisión)`, genera los **tramos** (pasos de la ruta) mediante Google Maps Directions y los guarda en la tabla `tramos`, y crea un chat asociado al trayecto en el microservicio de mensajes.
 
 **Modelo de precios:**
 
 - `precio_conductor`: Precio neto del conductor = el precio enviado por el conductor (verificado contra el rango aceptable)
 - `precio`: Precio total al pasajero = `(precio_conductor + STRIPE_FIXED_FEE) / (1 - STRIPE_PERCENT - PLATFORM_COMMISSION_PERCENT)`
-- **Verificación de precio**: El precio del conductor debe estar entre `distancia_km × EUR_PER_KM_MIN` y `distancia_km × EUR_PER_KM_MAX`. Si está fuera del rango, se devuelve error 400.
-- Variables configurables en `.env`: `EUR_PER_KM_TRAYECTO` (0.06), `EUR_PER_KM_MIN` (0.06), `EUR_PER_KM_MAX` (0.08), `STRIPE_PERCENT`, `STRIPE_FIXED_FEE`, `PLATFORM_COMMISSION_PERCENT`
+- **Verificación de precio** (`app/services/pricing/pricing-service.js`): el precio por plaza del conductor debe estar entre `min` y `max`, donde:
+  - `coste_trayecto = km × consumo × precio_gasóleo_provincia / 100 + km × desgaste`
+  - `max = min(km × PRICE_EUR_KM_MAX, coste_trayecto / plazas)` → **tope legal**: lo recaudado con todas las plazas nunca supera el coste del trayecto (Ley 9/2025 de Movilidad Sostenible y art. 101 LOTT: compartir gastos sin ánimo de lucro).
+  - `min = min(km × PRICE_EUR_KM_MIN, max)`
+  - Recomendado: `PRICE_EUR_KM_RECOMMENDED` (0,05 €/km, referencia BlaBlaCar) con rebaja `PRICE_LONG_TRIP_FACTOR` para los km por encima de `PRICE_LONG_TRIP_THRESHOLD_KM`.
+  - Si está fuera del rango se devuelve 400 con el `rango` calculado. El rango puede consultarse antes con `GET /api/trayecto/precio-recomendado`.
+- Variables configurables en `.env`: `PRICE_EUR_KM_MIN` (0.03), `PRICE_EUR_KM_RECOMMENDED` (0.05), `PRICE_EUR_KM_MAX` (0.07), `PRICE_LONG_TRIP_THRESHOLD_KM` (400), `PRICE_LONG_TRIP_FACTOR` (0.9), `FUEL_CONSUMPTION_L_100KM` (6.5), `FUEL_PRICE_FALLBACK_EUR_L` (1.5), `VEHICLE_WEAR_EUR_KM` (0.05), `STRIPE_PERCENT`, `STRIPE_FIXED_FEE`, `PLATFORM_COMMISSION_PERCENT`
 - Si `precio === 0`, el conductor ofrece el viaje gratis (sin verificación)
 
 **Body (JSON):**

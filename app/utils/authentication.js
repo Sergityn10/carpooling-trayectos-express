@@ -61,9 +61,11 @@ async function authenticate(req, res, next) {
   const token = extractToken(req);
 
   if (!token) {
+    // Sin sesión (modo invitado): el cliente debe mostrar el aviso de registro.
     return res.status(401).send({
       status: "Error",
-      message: "No se proporcionó un token de acceso",
+      code: "AUTH_REQUIRED",
+      message: "Necesitas iniciar sesión para realizar esta acción",
     });
   }
 
@@ -74,6 +76,7 @@ async function authenticate(req, res, next) {
     if (!user) {
       return res.status(401).send({
         status: "Error",
+        code: "TOKEN_INVALID",
         message: "Token inválido: identificador de usuario no encontrado",
       });
     }
@@ -83,6 +86,7 @@ async function authenticate(req, res, next) {
   } catch (error) {
     return res.status(401).send({
       status: "Error",
+      code: "TOKEN_INVALID",
       message: "No se proporcionó un token de acceso válido",
     });
   }

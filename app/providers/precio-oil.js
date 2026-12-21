@@ -163,13 +163,13 @@ function pickGasoilItem(items) {
 async function getGasoilAveragePriceByProvinciaId(idProvincia) {
   const items = await getPreciosMediosByProvinciaId(idProvincia);
   const item = pickGasoilItem(items);
-  item.averagePrice = parseFloat(item.averagePrice);
-  if (!item || typeof item.averagePrice !== "number") {
+  const averagePrice = parseFloat(item?.averagePrice);
+  if (!item || !Number.isFinite(averagePrice)) {
     throw new Error(
       `No se pudo obtener el precio medio de gasoil para la provincia ${idProvincia}`,
     );
   }
-  return item.averagePrice;
+  return averagePrice;
 }
 
 async function getGasoilAveragePriceByProvinciaNombre(provincia) {

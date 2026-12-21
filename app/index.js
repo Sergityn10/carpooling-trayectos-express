@@ -33,6 +33,7 @@ import {
   mutationLimiter,
   adminLimiter,
 } from "./middleware/rate-limiter.js";
+import { guestPublicView } from "./middleware/guest-public-view.js";
 
 const app = express();
 app.set("etag", false);
@@ -126,6 +127,7 @@ app.get(
   "/api/trayecto/viewport",
   searchLimiter,
   utilsAuthentication.tryAuthenticate,
+  guestPublicView,
   async (req, res) => {
     TrayectosController.obtenerTrayectosEnViewport(req, res);
   },
@@ -135,6 +137,7 @@ app.get(
   "/api/trayecto/search",
   searchLimiter,
   utilsAuthentication.tryAuthenticate,
+  guestPublicView,
   trackTrayectoSearch,
   async (req, res) => {
     TrayectosController.buscarTrayectos(req, res);
@@ -146,6 +149,14 @@ app.get(
   utilsAuthentication.authenticate,
   async (req, res) => {
     TrayectosController.obtenerMisTrayectos(req, res);
+  },
+);
+
+app.get(
+  "/api/trayecto/precio-recomendado",
+  utilsAuthentication.authenticate,
+  async (req, res) => {
+    TrayectosController.obtenerPrecioRecomendado(req, res);
   },
 );
 
@@ -168,6 +179,7 @@ app.get(
 app.get(
   "/api/trayecto/:id/completo",
   utilsAuthentication.tryAuthenticate,
+  guestPublicView,
   async (req, res) => {
     TrayectosController.obtenerTrayectoCompleto(req, res);
   },
@@ -184,6 +196,7 @@ app.get(
 app.get(
   "/api/trayecto/:id",
   utilsAuthentication.tryAuthenticate,
+  guestPublicView,
   async (req, res) => {
     TrayectosController.obtenerTrayectoPorId(req, res);
   },
@@ -208,6 +221,7 @@ app.post(
 app.get(
   "/api/trayecto/evento/:eventoId",
   utilsAuthentication.tryAuthenticate,
+  guestPublicView,
   async (req, res) => {
     TrayectosController.obtenerTrayectosPorEvento(req, res);
   },
@@ -216,6 +230,7 @@ app.get(
 app.get(
   "/api/trayecto/evento/:eventoId/cerca",
   utilsAuthentication.tryAuthenticate,
+  guestPublicView,
   async (req, res) => {
     TrayectosController.buscarTrayectosPorEvento(req, res);
   },
@@ -328,7 +343,7 @@ app.post(
 
 app.get(
   "/api/trayecto/conductor/:id",
-  utilsAuthentication.tryAuthenticate,
+  utilsAuthentication.authenticate,
   async (req, res) => {
     TrayectosController.obtenerTrayectosPorConductor(req, res);
   },
@@ -704,7 +719,7 @@ app.post(
 
 app.get(
   "/api/comments/user_id_commentator/:userId",
-  utilsAuthentication.tryAuthenticate,
+  utilsAuthentication.authenticate,
   async (req, res) => {
     OpinionsController.getOpinionByUserIdCommentator(req, res);
   },
@@ -712,14 +727,14 @@ app.get(
 
 app.get(
   "/api/comments/user_id_trayect/:userId",
-  utilsAuthentication.tryAuthenticate,
+  utilsAuthentication.authenticate,
   async (req, res) => {
     OpinionsController.getOpinionByUserIdTrayect(req, res);
   },
 );
 app.get(
   "/api/comments/travelId/:travelId",
-  utilsAuthentication.tryAuthenticate,
+  utilsAuthentication.authenticate,
   async (req, res) => {
     OpinionsController.getOpinionsByTravelId(req, res);
   },
@@ -761,7 +776,7 @@ app.get(
 
 app.get(
   "/api/reserva/profile/:userId",
-  utilsAuthentication.tryAuthenticate,
+  utilsAuthentication.authenticate,
   async (req, res) => {
     ReservaController.getPublicProfile(req, res);
   },
