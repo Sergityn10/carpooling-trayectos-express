@@ -38,5 +38,5 @@ USER node
 
 EXPOSE 4001
 
-# Sincronizar schema con la base de datos y arrancar la app
-CMD npx prisma db push && npx prisma generate && node app/index.js
+# Aplicar SQL previos (prisma/sql-previo), sincronizar schema y arrancar la app
+CMD sh scripts/aplicar-sql-previo.sh && npx prisma db push && npx prisma generate && node app/index.js
