@@ -34,6 +34,8 @@ import {
   adminLimiter,
 } from "./middleware/rate-limiter.js";
 import { guestPublicView } from "./middleware/guest-public-view.js";
+import { requireInternalService } from "./middleware/internal-service-auth.js";
+import { obtenerTrayectosEmbed } from "./services/embed/eventoEmbedService.js";
 
 const app = express();
 app.set("etag", false);
@@ -376,6 +378,31 @@ app.get(
 
 // ALERTAS DE TRAYECTOS
 app.use("/api/alertas", alertasRouter);
+
+// WIDGET PARA LA WEB DEL EVENTO (solo servidor de la webapp, con clave interna).
+// Fuera de /api para no compartir el rate limit por IP: todas las peticiones llegan
+// desde la misma IP. Quien llama ya ha comprobado que el widget está activado.
+app.get(
+  "/internal/embed/evento/:eventoId/trayectos",
+  requireInternalService,
+  async (req, res) => {
+    const eventoId = String(req.params.eventoId || "");
+    if (!/^[A-Za-z0-9-]{1,36}$/.test(eventoId)) {
+      return res.status(400).json({ status: "Error", message: "eventoId no válido" });
+    }
+    try {
+      const data = await obtenerTrayectosEmbed(eventoId, {
+        lat: req.query.lat,
+        lng: req.query.lng,
+        limit: req.query.limit,
+      });
+      return res.json({ status: "Success", eventoId, ...data });
+    } catch (error) {
+      console.error("[embed] Error obteniendo trayectos", error?.message ?? error);
+      return res.status(500).json({ status: "Error", message: "Error obteniendo trayectos" });
+    }
+  },
+);
 
 //CAE
 app.get(
