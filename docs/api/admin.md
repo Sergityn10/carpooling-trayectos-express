@@ -159,9 +159,12 @@ PUT /api/admin/reservas/:id
 | `trip_outcome` | string | Resultado del viaje |
 | `trip_outcome_reason` | string | Motivo del resultado |
 | `trip_outcome_at` | string | Fecha del resultado (ISO) |
-| `stripe_payment_intent_status` | string | Estado del pago en Stripe |
+
+El estado del pago no se edita aquí: se gestiona desde `/api/admin/payments` (carpooling-user).
 
 **Respuesta 200:** Reserva actualizada.
+
+**Respuesta 409:** El cambio contradice el pago. Por ejemplo, confirmar una reserva sin pagar o cancelar una con dinero retenido o cobrado. Eliminar una reserva con un pago activo también responde 409.
 
 ### Eliminar reserva
 

@@ -1,10 +1,12 @@
 import cron from "node-cron";
+import Stripe from "stripe";
 import { prisma } from "./database.js";
 import { UsersAPI } from "./utils/users-api.js";
 import { NotificationsAPI } from "./utils/notifications-api.js";
 import { ReservaController } from "./controllers/reserva.js";
 import { TRAYECTO_STATUS } from "./constants/statuses.js";
 import { RoutingEngine } from "./services/routing/routing-engine.js";
+import { reconcileReservaPayments } from "./services/reservaPagoService.js";
 import { TrajectoryLineStringService } from "./services/spatial/trajectory-linestring-service.js";
 
 function getMessagesBaseHeaders() {
@@ -475,6 +477,35 @@ export function startTrayectoChatCleanupCron({ schedule = "0 3 * * *" } = {}) {
       await tickCleanupFinalizedTrayectoChats();
     } catch (e) {
       console.error("Error en cron de limpieza de chats:", e);
+    } finally {
+      running = false;
+    }
+  });
+
+  task.start();
+  return task;
+}
+
+/** Corrige las reservas cuyo estado de cobro no coincide con Stripe. */
+export function startReservaPaymentReconcileCron({
+  schedule = "*/15 * * * *",
+} = {}) {
+  if (!process.env.STRIPE_SECRET_KEY) {
+    console.warn("[cron] Conciliación de pagos desactivada: falta STRIPE_SECRET_KEY");
+    return null;
+  }
+  const stripe = new Stripe(process.env.STRIPE_SECRET_KEY);
+  let running = false;
+  const task = cron.schedule(schedule, async () => {
+    if (running) return;
+    running = true;
+    try {
+      const result = await reconcileReservaPayments(stripe);
+      if (result.corrected || result.errors) {
+        console.log("[cron] Conciliación de pagos de reservas:", result);
+      }
+    } catch (e) {
+      console.error("Error en cron de conciliación de pagos:", e);
     } finally {
       running = false;
     }

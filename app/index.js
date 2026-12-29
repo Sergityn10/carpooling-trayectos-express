@@ -19,6 +19,7 @@ import {
   startTrayectoSoonReminderCron,
   startTrayectoChatCleanupCron,
   startTrayectoStatusCron,
+  startReservaPaymentReconcileCron,
 } from "./cron-jobs.js";
 import { OilPriceProvider } from "./providers/precio-oil.js";
 import { CAEUtils } from "./utils/cae.js";
@@ -82,6 +83,10 @@ startTrayectoSoonReminderCron({
 
 startTrayectoChatCleanupCron({
   schedule: process.env.TRAYECTO_CHAT_CLEANUP_CRON_SCHEDULE || "0 3 * * *",
+});
+
+startReservaPaymentReconcileCron({
+  schedule: process.env.RESERVA_PAYMENT_RECONCILE_CRON_SCHEDULE || "*/15 * * * *",
 });
 
 startRabbitMQ();
@@ -867,8 +872,9 @@ app.post(
 app.patch(
   "/api/reserva/:id/status",
   utilsAuthentication.authenticate,
+  utilsAuthentication.requireAdmin,
   async (req, res) => {
-    ReservaController.actualizarStatusReserva(req, res);
+    AdminController.adminUpdateReserva(req, res);
   },
 );
 

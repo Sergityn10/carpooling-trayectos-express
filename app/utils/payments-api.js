@@ -3,6 +3,27 @@ import dotenv from "dotenv";
 dotenv.config();
 const USUARIOS_URL = process.env.USUARIOS_URL;
 
+/**
+ * Datos del checkout en la respuesta de carpooling-user. Al crear la sesión
+ * devuelve el objeto de Stripe, cuyo identificador va en `id`. Sin él, la reserva
+ * no se reconocería como de pago y no se cobraría al terminar el viaje.
+ */
+export function parseCheckoutResponse(body) {
+  const session = body?.checkout_session ?? body ?? {};
+  const isSessionId = (id) => typeof id === "string" && id.startsWith("cs_");
+  const paymentIntent = body?.payment_intent_id ?? session.payment_intent;
+  return {
+    checkout_session_id:
+      body?.checkout_session_id ??
+      body?.session_id ??
+      (isSessionId(session.id) ? session.id : null),
+    checkout_url:
+      body?.checkout_url ?? body?.url ?? body?.stripe_url ?? session.url ?? null,
+    payment_intent_id: paymentIntent?.id ?? paymentIntent ?? null,
+    pricing: body?.pricing ?? null,
+  };
+}
+
 async function createCheckoutSession(payload, { headers = {} } = {}) {
   if (!USUARIOS_URL) {
     throw new Error("USUARIOS_URL no configurado");
@@ -30,27 +51,10 @@ async function createCheckoutSession(payload, { headers = {} } = {}) {
     if (!res.ok) {
       const msg =
         body?.message ?? body?.error ?? `Error ${res.status} en checkout`;
-      throw new Error(msg);
+      throw Object.assign(new Error(msg), { code: body?.errorCode ?? body?.code });
     }
 
-    const checkout_url =
-      body.checkout_url ??
-      body.url ??
-      body.stripe_url ??
-      body.checkout_session?.url ??
-      null;
-    const checkout_session_id =
-      body.checkout_session_id ??
-      body.session_id ??
-      body.checkout_session?.id ??
-      null;
-
-    return {
-      checkout_session_id,
-      checkout_url,
-      payment_intent_id: body.payment_intent_id ?? null,
-      pricing: body.pricing ?? null,
-    };
+    return parseCheckoutResponse(body);
   } catch (e) {
     clearTimeout(timeout);
     if (e.name === "AbortError") {
@@ -89,27 +93,10 @@ async function resumePaymentSession(payload, { headers = {} } = {}) {
     if (!res.ok) {
       const msg =
         body?.message ?? body?.error ?? `Error ${res.status} al reanudar pago`;
-      throw new Error(msg);
+      throw Object.assign(new Error(msg), { code: body?.errorCode ?? body?.code });
     }
 
-    const checkout_url =
-      body.checkout_url ??
-      body.url ??
-      body.stripe_url ??
-      body.checkout_session?.url ??
-      null;
-    const checkout_session_id =
-      body.checkout_session_id ??
-      body.session_id ??
-      body.checkout_session?.id ??
-      null;
-
-    return {
-      checkout_session_id,
-      checkout_url,
-      payment_intent_id: body.payment_intent_id ?? null,
-      pricing: body.pricing ?? null,
-    };
+    return parseCheckoutResponse(body);
   } catch (e) {
     clearTimeout(timeout);
     if (e.name === "AbortError") {

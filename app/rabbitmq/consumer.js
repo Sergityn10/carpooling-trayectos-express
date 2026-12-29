@@ -1,6 +1,15 @@
 import { prisma } from "../database.js";
 import { RESERVA_STATUS, TRAYECTO_STATUS } from "../constants/statuses.js";
 import { RoutingEngine } from "../services/routing/routing-engine.js";
+import {
+  PAYMENT_STATUS,
+  PAYMENT_STATUS_VALUES,
+} from "../constants/payment-status.js";
+import {
+  applyPaymentStatus,
+  cancelReservaAndReleaseSeat,
+  expirePendingCheckout,
+} from "../services/reservaPagoService.js";
 
 async function handleUserDeleted(data) {
   console.log(
@@ -226,453 +235,85 @@ async function handleCarDeleted(data) {
   );
 }
 
-async function handlePaymentIntentCreated(data) {
-  console.log(
-    `[EventConsumer] payment_intent.created - Payload completo:`,
-    JSON.stringify(data, null, 2),
-  );
-
-  const { id_reserva, payment_intent_id, mapped_status } = data;
+/** Aplica a la reserva el estado de cobro que comunica carpooling-user. */
+async function handlePaymentStatus(eventName, data, paymentStatus) {
+  const { id_reserva, payment_intent_id } = data ?? {};
   if (!id_reserva) {
-    console.log(
-      `[EventConsumer] payment_intent.created - ✗ No se encontró id_reserva en el payload`,
-    );
+    console.log(`[EventConsumer] ${eventName} - sin id_reserva, se ignora`);
     return;
   }
-
+  const result = await applyPaymentStatus({
+    idReserva: id_reserva,
+    paymentIntentId: payment_intent_id ?? null,
+    paymentStatus,
+  });
   console.log(
-    `[EventConsumer] payment_intent.created - Procesando reserva ${id_reserva} | payment_intent_id: ${payment_intent_id ?? "(no incluido)"} | mapped_status: ${mapped_status ?? "(no incluido)"}`,
+    `[EventConsumer] ${eventName} - reserva ${id_reserva} | pago ${payment_intent_id ?? "?"} | ${paymentStatus}: ${result.applied ? "aplicado" : `sin cambios (${result.reason})`}`,
   );
+}
 
-  if (mapped_status !== "completed") {
-    console.log(
-      `[EventConsumer] payment_intent.created - ⚠ mapped_status no es "completed" (${mapped_status}), no se actualiza la reserva`,
-    );
-    return;
-  }
-
-  let reserva;
-  try {
-    reserva = await prisma.reserva.findUnique({
-      where: { id_reserva: String(id_reserva) },
-    });
-  } catch (error) {
-    console.error(
-      `[EventConsumer] payment_intent.created - ✗ Error al buscar reserva ${id_reserva}:`,
-      error?.message ?? error,
-    );
-    return;
-  }
-
-  if (!reserva) {
-    console.log(
-      `[EventConsumer] payment_intent.created - ✗ Reserva ${id_reserva} no encontrada en BD`,
-    );
-    return;
-  }
-
-  console.log(
-    `[EventConsumer] payment_intent.created - Reserva ${id_reserva} encontrada | estado actual: ${reserva.status}`,
-  );
-
-  if (reserva.status === RESERVA_STATUS.COMPLETED) {
-    console.log(
-      `[EventConsumer] payment_intent.created - ⚠ Reserva ${id_reserva} ya está completed, no se actualiza`,
-    );
-    return;
-  }
-
-  try {
-    const updated = await prisma.reserva.update({
-      where: { id_reserva: String(id_reserva) },
-      data: {
-        status: RESERVA_STATUS.COMPLETED,
-        ...(payment_intent_id && {
-          stripe_payment_intent_id: payment_intent_id,
-        }),
-      },
-    });
-    console.log(
-      `[EventConsumer] payment_intent.created - ✓ Reserva ${id_reserva} actualizada a completed | stripe_payment_intent_id: ${updated.stripe_payment_intent_id ?? "(no guardado)"}`,
-    );
-  } catch (error) {
-    console.error(
-      `[EventConsumer] payment_intent.created - ✗ Error al actualizar reserva ${id_reserva}:`,
-      error?.message ?? error,
-    );
-    console.error(`[EventConsumer] Stack:`, error?.stack ?? "(sin stack)");
-  }
+async function handlePaymentIntentCreated(data) {
+  // Solo confirma la reserva cuando el checkout se ha completado.
+  if (data?.mapped_status !== "completed") return;
+  // Las versiones antiguas de carpooling-user no envían payment_status: en ese
+  // caso solo se sabe que el dinero está retenido, no cobrado.
+  const paymentStatus = PAYMENT_STATUS_VALUES.includes(data.payment_status)
+    ? data.payment_status
+    : PAYMENT_STATUS.AUTHORIZED;
+  await handlePaymentStatus("payment_intent.created", data, paymentStatus);
 }
 
 async function handlePaymentIntentCaptured(data) {
-  console.log(
-    `[EventConsumer] payment_intent.captured - Payload completo:`,
-    JSON.stringify(data, null, 2),
+  await handlePaymentStatus(
+    "payment_intent.captured",
+    data,
+    PAYMENT_STATUS.CAPTURED,
   );
-
-  const {
-    id_reserva,
-    payment_intent_id,
-    gross_amount_cents,
-    net_amount_cents,
-    commission_amount_cents,
-    currency,
-  } = data;
-  if (!id_reserva) {
-    console.log(
-      `[EventConsumer] payment_intent.captured - ✗ No se encontró id_reserva en el payload`,
-    );
-    return;
-  }
-
-  console.log(
-    `[EventConsumer] payment_intent.captured - Procesando reserva ${id_reserva} | payment_intent_id: ${payment_intent_id ?? "(no incluido)"} | bruto: ${gross_amount_cents ?? "?"} | neto: ${net_amount_cents ?? "?"} | comisión: ${commission_amount_cents ?? "?"} ${currency ?? ""}`,
-  );
-
-  let reserva;
-  try {
-    reserva = await prisma.reserva.findUnique({
-      where: { id_reserva: String(id_reserva) },
-    });
-  } catch (error) {
-    console.error(
-      `[EventConsumer] payment_intent.captured - ✗ Error al buscar reserva ${id_reserva}:`,
-      error?.message ?? error,
-    );
-    return;
-  }
-
-  if (!reserva) {
-    console.log(
-      `[EventConsumer] payment_intent.captured - ✗ Reserva ${id_reserva} no encontrada en BD`,
-    );
-    return;
-  }
-
-  console.log(
-    `[EventConsumer] payment_intent.captured - Reserva ${id_reserva} encontrada | estado actual: ${reserva.status}`,
-  );
-
-  if (reserva.status === RESERVA_STATUS.COMPLETED) {
-    console.log(
-      `[EventConsumer] payment_intent.captured - ⚠ Reserva ${id_reserva} ya está completed, no se actualiza`,
-    );
-    return;
-  }
-
-  try {
-    const updated = await prisma.reserva.update({
-      where: { id_reserva: String(id_reserva) },
-      data: {
-        status: RESERVA_STATUS.COMPLETED,
-        ...(payment_intent_id && {
-          stripe_payment_intent_id: payment_intent_id,
-        }),
-      },
-    });
-    console.log(
-      `[EventConsumer] payment_intent.captured - ✓ Reserva ${id_reserva} actualizada a completed | stripe_payment_intent_id: ${updated.stripe_payment_intent_id ?? "(no guardado)"}`,
-    );
-  } catch (error) {
-    console.error(
-      `[EventConsumer] payment_intent.captured - ✗ Error al actualizar reserva ${id_reserva}:`,
-      error?.message ?? error,
-    );
-    console.error(`[EventConsumer] Stack:`, error?.stack ?? "(sin stack)");
-  }
 }
 
 async function handlePaymentIntentSucceeded(data) {
-  console.log(
-    `[EventConsumer] payment_intent.succeeded - Payload completo:`,
-    JSON.stringify(data, null, 2),
+  await handlePaymentStatus(
+    "payment_intent.succeeded",
+    data,
+    PAYMENT_STATUS.CAPTURED,
   );
-
-  const { id_reserva, payment_intent_id } = data;
-  if (!id_reserva) {
-    console.log(
-      `[EventConsumer] payment_intent.succeeded - ✗ No se encontró id_reserva en el payload`,
-    );
-    return;
-  }
-
-  console.log(
-    `[EventConsumer] payment_intent.succeeded - Procesando reserva ${id_reserva} | payment_intent_id: ${payment_intent_id ?? "(no incluido)"}`,
-  );
-
-  let reserva;
-  try {
-    reserva = await prisma.reserva.findUnique({
-      where: { id_reserva: String(id_reserva) },
-    });
-  } catch (error) {
-    console.error(
-      `[EventConsumer] payment_intent.succeeded - ✗ Error al buscar reserva ${id_reserva}:`,
-      error?.message ?? error,
-    );
-    return;
-  }
-
-  if (!reserva) {
-    console.log(
-      `[EventConsumer] payment_intent.succeeded - ✗ Reserva ${id_reserva} no encontrada en BD`,
-    );
-    return;
-  }
-
-  console.log(
-    `[EventConsumer] payment_intent.succeeded - Reserva ${id_reserva} encontrada | estado actual: ${reserva.status}`,
-  );
-
-  if (reserva.status === RESERVA_STATUS.COMPLETED) {
-    console.log(
-      `[EventConsumer] payment_intent.succeeded - ⚠ Reserva ${id_reserva} ya está completed, no se actualiza`,
-    );
-    return;
-  }
-
-  try {
-    const updated = await prisma.reserva.update({
-      where: { id_reserva: String(id_reserva) },
-      data: {
-        status: RESERVA_STATUS.COMPLETED,
-        ...(payment_intent_id && {
-          stripe_payment_intent_id: payment_intent_id,
-        }),
-      },
-    });
-    console.log(
-      `[EventConsumer] payment_intent.succeeded - ✓ Reserva ${id_reserva} actualizada a completed | stripe_payment_intent_id: ${updated.stripe_payment_intent_id ?? "(no guardado)"}`,
-    );
-  } catch (error) {
-    console.error(
-      `[EventConsumer] payment_intent.succeeded - ✗ Error al actualizar reserva ${id_reserva}:`,
-      error?.message ?? error,
-    );
-    console.error(`[EventConsumer] Stack:`, error?.stack ?? "(sin stack)");
-  }
 }
 
+/**
+ * Error definitivo al preparar el pago (p. ej. el conductor no puede cobrar).
+ * Un rechazo de tarjeta no llega aquí: el pasajero puede reintentarlo.
+ */
 async function handlePaymentIntentFailed(data) {
+  if (!data?.id_reserva) return;
+  const reserva = await prisma.reserva.findUnique({
+    where: { id_reserva: String(data.id_reserva) },
+  });
+  if (!reserva || reserva.status !== RESERVA_STATUS.PENDING) return;
+  const canceled = await cancelReservaAndReleaseSeat(reserva);
   console.log(
-    `[EventConsumer] payment_intent.failed - Payload completo:`,
-    JSON.stringify(data, null, 2),
+    `[EventConsumer] payment_intent.failed - reserva ${data.id_reserva} ${canceled ? "cancelada" : "sin cambios"}`,
   );
-
-  const { id_reserva } = data;
-  if (!id_reserva) {
-    console.log(
-      `[EventConsumer] payment_intent.failed - ✗ No se encontró id_reserva en el payload`,
-    );
-    return;
-  }
-
-  console.log(
-    `[EventConsumer] payment_intent.failed - Procesando reserva ${id_reserva}`,
-  );
-
-  let reserva;
-  try {
-    reserva = await prisma.reserva.findUnique({
-      where: { id_reserva: String(id_reserva) },
-    });
-  } catch (error) {
-    console.error(
-      `[EventConsumer] payment_intent.failed - ✗ Error al buscar reserva ${id_reserva}:`,
-      error?.message ?? error,
-    );
-    return;
-  }
-
-  if (!reserva) {
-    console.log(
-      `[EventConsumer] payment_intent.failed - ✗ Reserva ${id_reserva} no encontrada en BD`,
-    );
-    return;
-  }
-
-  console.log(
-    `[EventConsumer] payment_intent.failed - Reserva ${id_reserva} encontrada | estado actual: ${reserva.status} | id_trayecto: ${reserva.id_trayecto}`,
-  );
-
-  if (reserva.status === RESERVA_STATUS.COMPLETED) {
-    console.log(
-      `[EventConsumer] payment_intent.failed - ⚠ Reserva ${id_reserva} ya completada, ignorando fallo`,
-    );
-    return;
-  }
-
-  try {
-    await prisma.$transaction([
-      prisma.reserva.update({
-        where: { id_reserva: String(id_reserva) },
-        data: { status: RESERVA_STATUS.CANCELED },
-      }),
-      prisma.$executeRawUnsafe(
-        "UPDATE trayectos SET disponible = CASE WHEN disponible < plazas THEN disponible + 1 ELSE disponible END WHERE id = ?",
-        reserva.id_trayecto,
-      ),
-    ]);
-    console.log(
-      `[EventConsumer] payment_intent.failed - ✓ Reserva ${id_reserva} cancelada y plaza liberada en trayecto ${reserva.id_trayecto}`,
-    );
-  } catch (error) {
-    console.error(
-      `[EventConsumer] payment_intent.failed - ✗ Error al cancelar reserva ${id_reserva}:`,
-      error?.message ?? error,
-    );
-    console.error(`[EventConsumer] Stack:`, error?.stack ?? "(sin stack)");
-  }
 }
 
 async function handlePaymentIntentCanceled(data) {
-  console.log(
-    `[EventConsumer] payment_intent.canceled - Payload completo:`,
-    JSON.stringify(data, null, 2),
+  await handlePaymentStatus(
+    "payment_intent.canceled",
+    data,
+    data?.mapped_status === "refunded"
+      ? PAYMENT_STATUS.REFUNDED
+      : PAYMENT_STATUS.CANCELED,
   );
-
-  const { id_reserva } = data;
-  if (!id_reserva) {
-    console.log(
-      `[EventConsumer] payment_intent.canceled - ✗ No se encontró id_reserva en el payload`,
-    );
-    return;
-  }
-
-  console.log(
-    `[EventConsumer] payment_intent.canceled - Procesando reserva ${id_reserva}`,
-  );
-
-  let reserva;
-  try {
-    reserva = await prisma.reserva.findUnique({
-      where: { id_reserva: String(id_reserva) },
-    });
-  } catch (error) {
-    console.error(
-      `[EventConsumer] payment_intent.canceled - ✗ Error al buscar reserva ${id_reserva}:`,
-      error?.message ?? error,
-    );
-    return;
-  }
-
-  if (!reserva) {
-    console.log(
-      `[EventConsumer] payment_intent.canceled - ✗ Reserva ${id_reserva} no encontrada en BD`,
-    );
-    return;
-  }
-
-  console.log(
-    `[EventConsumer] payment_intent.canceled - Reserva ${id_reserva} encontrada | estado actual: ${reserva.status} | id_trayecto: ${reserva.id_trayecto}`,
-  );
-
-  if (reserva.status === RESERVA_STATUS.CANCELED) {
-    console.log(
-      `[EventConsumer] payment_intent.canceled - ⚠ Reserva ${id_reserva} ya cancelada, no se actualiza`,
-    );
-    return;
-  }
-  if (reserva.status === RESERVA_STATUS.COMPLETED) {
-    console.log(
-      `[EventConsumer] payment_intent.canceled - ⚠ Reserva ${id_reserva} ya completada, no se cancela`,
-    );
-    return;
-  }
-
-  try {
-    await prisma.$transaction([
-      prisma.reserva.update({
-        where: { id_reserva: String(id_reserva) },
-        data: { status: RESERVA_STATUS.CANCELED },
-      }),
-      prisma.$executeRawUnsafe(
-        "UPDATE trayectos SET disponible = CASE WHEN disponible < plazas THEN disponible + 1 ELSE disponible END WHERE id = ?",
-        reserva.id_trayecto,
-      ),
-    ]);
-    console.log(
-      `[EventConsumer] payment_intent.canceled - ✓ Reserva ${id_reserva} cancelada y plaza liberada en trayecto ${reserva.id_trayecto}`,
-    );
-  } catch (error) {
-    console.error(
-      `[EventConsumer] payment_intent.canceled - ✗ Error al cancelar reserva ${id_reserva}:`,
-      error?.message ?? error,
-    );
-    console.error(`[EventConsumer] Stack:`, error?.stack ?? "(sin stack)");
-  }
 }
 
 async function handleCheckoutSessionExpired(data) {
+  if (!data?.id_reserva) return;
+  const canceled = await expirePendingCheckout({
+    idReserva: data.id_reserva,
+    checkoutSessionId: data.checkout_session_id ?? null,
+  });
   console.log(
-    `[EventConsumer] checkout_session.expired - Payload completo:`,
-    JSON.stringify(data, null, 2),
+    `[EventConsumer] checkout_session.expired - reserva ${data.id_reserva} ${canceled ? "cancelada" : "sin cambios"}`,
   );
-
-  const { id_reserva } = data;
-  if (!id_reserva) {
-    console.log(
-      `[EventConsumer] checkout_session.expired - ✗ No se encontró id_reserva en el payload`,
-    );
-    return;
-  }
-
-  console.log(
-    `[EventConsumer] checkout_session.expired - Procesando reserva ${id_reserva}`,
-  );
-
-  let reserva;
-  try {
-    reserva = await prisma.reserva.findUnique({
-      where: { id_reserva: String(id_reserva) },
-    });
-  } catch (error) {
-    console.error(
-      `[EventConsumer] checkout_session.expired - ✗ Error al buscar reserva ${id_reserva}:`,
-      error?.message ?? error,
-    );
-    return;
-  }
-
-  if (!reserva) {
-    console.log(
-      `[EventConsumer] checkout_session.expired - ✗ Reserva ${id_reserva} no encontrada en BD`,
-    );
-    return;
-  }
-
-  console.log(
-    `[EventConsumer] checkout_session.expired - Reserva ${id_reserva} encontrada | estado actual: ${reserva.status}`,
-  );
-
-  if (reserva.status !== RESERVA_STATUS.PENDING) {
-    console.log(
-      `[EventConsumer] checkout_session.expired - ⚠ Reserva ${id_reserva} no está pending (estado: ${reserva.status}), no se cancela`,
-    );
-    return;
-  }
-
-  try {
-    await prisma.$transaction([
-      prisma.reserva.update({
-        where: { id_reserva: String(id_reserva) },
-        data: { status: RESERVA_STATUS.CANCELED },
-      }),
-      prisma.$executeRawUnsafe(
-        "UPDATE trayectos SET disponible = CASE WHEN disponible < plazas THEN disponible + 1 ELSE disponible END WHERE id = ?",
-        reserva.id_trayecto,
-      ),
-    ]);
-    console.log(
-      `[EventConsumer] checkout_session.expired - ✓ Reserva ${id_reserva} cancelada y plaza liberada`,
-    );
-  } catch (error) {
-    console.error(
-      `[EventConsumer] checkout_session.expired - ✗ Error al cancelar reserva ${id_reserva}:`,
-      error?.message ?? error,
-    );
-    console.error(`[EventConsumer] Stack:`, error?.stack ?? "(sin stack)");
-  }
 }
 
 async function handlePlatformEventDeleted(data) {

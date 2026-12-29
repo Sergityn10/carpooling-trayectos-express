@@ -1,6 +1,46 @@
 import { prisma } from "../database.js";
 import { PaginationUtils } from "../utils/pagination.js";
 import { UsersAPI } from "../utils/users-api.js";
+import {
+  RESERVA_STATUS,
+  RESERVA_STATUS_VALUES,
+  TRIP_OUTCOME_VALUES,
+} from "../constants/statuses.js";
+import { LIVE_PAYMENT_STATUSES } from "../constants/payment-status.js";
+import { cancelReservaAndReleaseSeat } from "../services/reservaPagoService.js";
+
+/**
+ * Impide que un cambio manual deje la reserva en contradicción con el dinero.
+ * El cobro solo se gestiona desde la sección de pagos (contra Stripe).
+ *
+ * @returns {string|null} motivo del rechazo, o null si el cambio es válido.
+ */
+export function validateAdminReservaChange(reserva, { status, trip_outcome }) {
+  if (trip_outcome !== undefined && !TRIP_OUTCOME_VALUES.includes(trip_outcome)) {
+    return `trip_outcome no válido. Valores: ${TRIP_OUTCOME_VALUES.join(", ")}`;
+  }
+  if (status === undefined || status === reserva.status) return null;
+  if (!RESERVA_STATUS_VALUES.includes(status)) {
+    return `status no válido. Valores: ${RESERVA_STATUS_VALUES.join(", ")}`;
+  }
+  if (reserva.status === RESERVA_STATUS.CANCELED) {
+    return "Una reserva cancelada no se puede reactivar: su plaza ya se liberó";
+  }
+  const isPaid = Boolean(
+    reserva.stripe_checkout_session_id || reserva.stripe_payment_intent_id,
+  );
+  if (!isPaid) return null;
+  if (LIVE_PAYMENT_STATUSES.includes(reserva.stripe_payment_intent_status)) {
+    return "La reserva tiene dinero retenido o cobrado: libera o reembolsa el pago desde la sección de pagos";
+  }
+  if (status !== RESERVA_STATUS.CANCELED) {
+    return "El estado de una reserva de pago lo decide Stripe: sincroniza el pago desde la sección de pagos";
+  }
+  if (reserva.status === RESERVA_STATUS.COMPLETED && !reserva.stripe_payment_intent_status) {
+    return "Sincroniza primero el pago: aún no se conoce su estado real";
+  }
+  return null;
+}
 
 // =================== RESERVAS ===================
 
@@ -73,7 +113,6 @@ async function adminUpdateReserva(req, res) {
       "trip_outcome",
       "trip_outcome_reason",
       "trip_outcome_at",
-      "stripe_payment_intent_status",
       "id_organization",
     ];
     const updateData = {};
@@ -89,6 +128,19 @@ async function adminUpdateReserva(req, res) {
 
     if (updateData.trip_outcome_at) {
       updateData.trip_outcome_at = new Date(updateData.trip_outcome_at);
+    }
+
+    const rejection = validateAdminReservaChange(existing, updateData);
+    if (rejection) {
+      return res.status(409).send({ status: "Error", message: rejection });
+    }
+
+    if (
+      updateData.status === RESERVA_STATUS.CANCELED &&
+      existing.status !== RESERVA_STATUS.CANCELED
+    ) {
+      await cancelReservaAndReleaseSeat(existing);
+      delete updateData.status;
     }
 
     const updated = await prisma.reserva.update({
@@ -109,6 +161,14 @@ async function adminDeleteReserva(req, res) {
     const existing = await prisma.reserva.findUnique({ where: { id_reserva: id } });
     if (!existing) {
       return res.status(404).send({ status: "Error", message: "Reserva no encontrada" });
+    }
+
+    if (LIVE_PAYMENT_STATUSES.includes(existing.stripe_payment_intent_status)) {
+      return res.status(409).send({
+        status: "Error",
+        message:
+          "La reserva tiene dinero retenido o cobrado: libera o reembolsa el pago antes de eliminarla",
+      });
     }
 
     await prisma.reserva.delete({ where: { id_reserva: id } });

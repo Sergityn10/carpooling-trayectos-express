@@ -7,12 +7,19 @@ import { NotificationsAPI } from "../utils/notifications-api.js";
 import { PaginationUtils } from "../utils/pagination.js";
 import {
   RESERVA_STATUS,
-  RESERVA_STATUS_VALUES,
   TRIP_OUTCOME,
   TRAYECTO_STATUS,
 } from "../constants/statuses.js";
 import { RabbitMQ } from "../rabbitmq/connection.js";
 import { PaymentsAPI } from "../utils/payments-api.js";
+import { PAYMENT_STATUS } from "../constants/payment-status.js";
+import {
+  applyPaymentStatus,
+  cancelReservaAndReleaseSeat,
+  paymentStatusFromStripe,
+  reportPaymentIssue,
+  requestEscrowRelease,
+} from "../services/reservaPagoService.js";
 
 import Stripe from "stripe";
 dotenv.config();
@@ -25,6 +32,14 @@ const stripe = process.env.STRIPE_SECRET_KEY
 const PLATFORM_COMMISSION_PERCENT = parseFloat(
   process.env.PLATFORM_COMMISSION_PERCENT || "0.15",
 );
+
+// Al reactivar una reserva cancelada no deben quedar datos del pago anterior.
+const CLEARED_PAYMENT_DATA = Object.freeze({
+  stripe_checkout_session_id: null,
+  stripe_payment_intent_id: null,
+  stripe_payment_intent_status: null,
+  stripe_url: null,
+});
 
 async function getRatedTrayectoIdsForUser(userId, trayectoIds) {
   if (!userId) return new Set();
@@ -315,14 +330,14 @@ async function addReserva(req, res) {
       if (isFree) {
         await prisma.reserva.update({
           where: { id_reserva: reservaId },
-          data: { status: RESERVA_STATUS.COMPLETED },
+          data: { status: RESERVA_STATUS.COMPLETED, ...CLEARED_PAYMENT_DATA },
         });
         reserva.status = RESERVA_STATUS.COMPLETED;
       } else if (existing.status === RESERVA_STATUS.CANCELED) {
         // Re-activar reserva cancelada a pending para pago
         await prisma.reserva.update({
           where: { id_reserva: reservaId },
-          data: { status: RESERVA_STATUS.PENDING },
+          data: { status: RESERVA_STATUS.PENDING, ...CLEARED_PAYMENT_DATA },
         });
         reserva.status = RESERVA_STATUS.PENDING;
       }
@@ -408,6 +423,22 @@ async function addReserva(req, res) {
         "Error al crear sesión de checkout:",
         error?.message ?? error,
       );
+      // Sin sesión de pago la reserva no se puede completar: no ocupa plaza.
+      if (decrementedDisponible) {
+        await cancelReservaAndReleaseSeat({
+          id_reserva: reservaId,
+          id_trayecto: trayecto_id,
+        }).catch((e) =>
+          console.error("Error liberando la plaza:", e?.message ?? e),
+        );
+      }
+      if (error?.code === "PAYMENTS_BLOCKED") {
+        return res.status(403).send({
+          status: "Error",
+          code: error.code,
+          message: error.message,
+        });
+      }
       return res.status(502).send({
         status: "Error",
         message:
@@ -667,6 +698,19 @@ async function deleteReserva(req, res) {
     });
   }
 
+  // Un viaje ya realizado no se cancela (devolvería el pago o borraría la deuda).
+  if (
+    !isAdmin &&
+    String(reserva.trayecto_status ?? "").toLowerCase() ===
+      TRAYECTO_STATUS.FINALIZADO
+  ) {
+    return res.status(409).send({
+      status: "Error",
+      code: "TRIP_ALREADY_FINISHED",
+      message: "No se puede cancelar una reserva de un viaje finalizado",
+    });
+  }
+
   if (String(reserva.status ?? "").toLowerCase() === RESERVA_STATUS.CANCELED) {
     return res
       .status(200)
@@ -698,6 +742,16 @@ async function deleteReserva(req, res) {
       message: "No se proporcionó un token de acceso",
     });
   }
+  let paymentStatus = null;
+  if (!paymentIntentId && reserva.stripe_checkout_session_id && stripe) {
+    // Cierra el checkout abierto para que no se pueda pagar una reserva cancelada.
+    // Falla si ya está pagado o caducado; en ese caso lo resuelve la conciliación.
+    await stripe.checkout.sessions
+      .expire(reserva.stripe_checkout_session_id)
+      .catch((e) =>
+        console.warn("No se pudo cerrar el checkout:", e?.message ?? e),
+      );
+  }
   if (paymentIntentId) {
     try {
       const response = await fetch(
@@ -720,6 +774,9 @@ async function deleteReserva(req, res) {
           .status(502)
           .send({ status: "Error", message: msg, details: body ?? undefined });
       }
+      paymentStatus = body?.refund
+        ? PAYMENT_STATUS.REFUNDED
+        : PAYMENT_STATUS.CANCELED;
     } catch (e) {
       return res.status(502).send({
         status: "Error",
@@ -730,16 +787,12 @@ async function deleteReserva(req, res) {
   }
 
   try {
-    await prisma.$transaction([
-      prisma.reserva.update({
-        where: { id_reserva: idReserva },
-        data: { status: RESERVA_STATUS.CANCELED },
-      }),
-      prisma.$executeRawUnsafe(
-        "UPDATE trayectos SET disponible = CASE WHEN disponible < plazas THEN disponible + 1 ELSE disponible END WHERE id = ?",
-        reserva.id_trayecto,
-      ),
-    ]);
+    // El evento de pago cancelado puede haberla cancelado ya: la plaza se
+    // libera una sola vez.
+    await cancelReservaAndReleaseSeat(
+      reserva,
+      paymentStatus ? { stripe_payment_intent_status: paymentStatus } : {},
+    );
 
     // Publicar evento para que el microservicio de mensajes elimine al usuario del chat
     RabbitMQ.publishEvent("reserva.chat.leave", {
@@ -849,7 +902,7 @@ async function confirmarViajeExitoso(req, res) {
   }
 
   // Reserva de trayecto gratuito: no hay pago que capturar
-  if (!reserva.stripe_checkout_session_id) {
+  if (!reserva.stripe_checkout_session_id && !reserva.stripe_payment_intent_id) {
     await prisma.reserva.update({
       where: { id_reserva: idReserva },
       data: {
@@ -929,7 +982,7 @@ async function confirmarViajeExitoso(req, res) {
   }
 
   await prisma.$executeRawUnsafe(
-    `UPDATE reservas SET trip_outcome = '${TRIP_OUTCOME.SUCCESS}', trip_outcome_reason = NULL, trip_outcome_at = NOW(), stripe_payment_intent_id = COALESCE(stripe_payment_intent_id, ?), stripe_payment_intent_status = COALESCE(stripe_payment_intent_status, 'captured') WHERE id_reserva = ?`,
+    `UPDATE reservas SET trip_outcome = '${TRIP_OUTCOME.SUCCESS}', trip_outcome_reason = NULL, trip_outcome_at = NOW(), stripe_payment_intent_id = COALESCE(stripe_payment_intent_id, ?), stripe_payment_intent_status = '${PAYMENT_STATUS.CAPTURED}' WHERE id_reserva = ?`,
     paymentIntentId,
     idReserva,
   );
@@ -1124,7 +1177,10 @@ async function capturarPagosTrayecto(trayectoId) {
       id_trayecto: trayectoId,
       status: RESERVA_STATUS.COMPLETED,
       trip_outcome: TRIP_OUTCOME.PENDING,
-      stripe_checkout_session_id: { not: null },
+      OR: [
+        { stripe_checkout_session_id: { not: null } },
+        { stripe_payment_intent_id: { not: null } },
+      ],
     },
   });
 
@@ -1172,7 +1228,9 @@ async function capturarPagosTrayecto(trayectoId) {
       if (!stripe) {
         throw new Error("STRIPE_SECRET_KEY no está configurado en el servidor");
       }
-      const pi = await stripe.paymentIntents.retrieve(paymentIntentId);
+      const pi = await stripe.paymentIntents.retrieve(paymentIntentId, {
+        expand: ["latest_charge"],
+      });
 
       if (pi.status === "requires_capture") {
         const capturedPi = await stripe.paymentIntents.capture(paymentIntentId);
@@ -1183,11 +1241,14 @@ async function capturarPagosTrayecto(trayectoId) {
           capturedPi.status,
         );
         captured++;
-      } else if (pi.status === "succeeded") {
+      } else if (paymentStatusFromStripe(pi) === PAYMENT_STATUS.CAPTURED) {
         console.log(
           "[capturarPagosTrayecto] PaymentIntent ya succeeded:",
           paymentIntentId,
         );
+        if (pi.metadata?.escrow === "true") {
+          await requestEscrowRelease(reserva, paymentIntentId);
+        }
         captured++;
       } else {
         console.warn(
@@ -1196,6 +1257,14 @@ async function capturarPagosTrayecto(trayectoId) {
           "→",
           pi.status,
         );
+        const paymentStatus = paymentStatusFromStripe(pi);
+        if (paymentStatus) {
+          await applyPaymentStatus({
+            idReserva: reserva.id_reserva,
+            paymentIntentId,
+            paymentStatus,
+          });
+        }
         errors.push({
           reserva: reserva.id_reserva,
           error: `PaymentIntent status: ${pi.status}`,
@@ -1204,7 +1273,7 @@ async function capturarPagosTrayecto(trayectoId) {
       }
 
       await prisma.$executeRawUnsafe(
-        `UPDATE reservas SET trip_outcome = '${TRIP_OUTCOME.SUCCESS}', trip_outcome_reason = NULL, trip_outcome_at = NOW(), stripe_payment_intent_id = COALESCE(stripe_payment_intent_id, ?), stripe_payment_intent_status = COALESCE(stripe_payment_intent_status, 'captured') WHERE id_reserva = ?`,
+        `UPDATE reservas SET trip_outcome = '${TRIP_OUTCOME.SUCCESS}', trip_outcome_reason = NULL, trip_outcome_at = NOW(), stripe_payment_intent_id = COALESCE(stripe_payment_intent_id, ?), stripe_payment_intent_status = '${PAYMENT_STATUS.CAPTURED}' WHERE id_reserva = ?`,
         paymentIntentId,
         reserva.id_reserva,
       );
@@ -1214,6 +1283,11 @@ async function capturarPagosTrayecto(trayectoId) {
         reserva.id_reserva,
         error?.message ?? error,
       );
+      reportPaymentIssue({
+        type: "capture_failed",
+        reserva,
+        error: error?.message ?? "Error desconocido",
+      });
       errors.push({
         reserva: reserva.id_reserva,
         error: error?.message ?? "Error desconocido",
@@ -1228,59 +1302,6 @@ async function capturarPagosTrayecto(trayectoId) {
     errors.length,
   );
   return { captured, errors };
-}
-
-async function actualizarStatusReserva(req, res) {
-  const { id } = req.params;
-  const { status, payment_intent_id } = req.body;
-  console.log();
-  const VALID_STATUSES = RESERVA_STATUS_VALUES;
-
-  if (!status) {
-    return res
-      .status(400)
-      .send({ status: "Error", message: "status es obligatorio" });
-  }
-
-  if (!VALID_STATUSES.includes(status)) {
-    return res.status(400).send({
-      status: "Error",
-      message: `status no válido. Valores permitidos: ${VALID_STATUSES.join(", ")}`,
-    });
-  }
-
-  const reserva = await prisma.reserva.findUnique({
-    where: { id_reserva: String(id) },
-  });
-
-  if (!reserva) {
-    return res
-      .status(404)
-      .send({ status: "Error", message: "Reserva no encontrada" });
-  }
-
-  const data = { status };
-  if (payment_intent_id) {
-    data.stripe_payment_intent_id = payment_intent_id;
-  }
-
-  try {
-    const updated = await prisma.reserva.update({
-      where: { id_reserva: String(id) },
-      data,
-    });
-
-    return res.status(200).send({
-      status: "Success",
-      message: "Estado de la reserva actualizado correctamente",
-      reserva: updated,
-    });
-  } catch (error) {
-    return res.status(500).send({
-      status: "Error",
-      message: "Error al actualizar el estado de la reserva",
-    });
-  }
 }
 
 async function reservaQR(req, res) {
@@ -1360,6 +1381,7 @@ async function reservaQR(req, res) {
             where: { id_reserva: reservaId },
             data: {
               status: reservaStatus,
+              ...CLEARED_PAYMENT_DATA,
               ...(id_organization ? { id_organization } : {}),
             },
           });
@@ -1495,6 +1517,17 @@ async function reservaQR(req, res) {
         "Error al crear sesión de checkout (QR):",
         error?.message ?? error,
       );
+      if (error?.code === "PAYMENTS_BLOCKED") {
+        await cancelReservaAndReleaseSeat({
+          id_reserva: reservaId,
+          id_trayecto: trayecto_id,
+        });
+        return res.status(403).send({
+          status: "Error",
+          code: error.code,
+          message: error.message,
+        });
+      }
       return res.status(201).send({
         status: "Success",
         message:
@@ -1590,7 +1623,9 @@ async function getUserStats(req, res) {
       `SELECT COALESCE(SUM(t.precio_conductor), 0) AS total_ganado
        FROM trayectos t
        INNER JOIN reservas r ON r.id_trayecto = t.id
-       WHERE t.conductor = ? AND t.status = '${TRAYECTO_STATUS.FINALIZADO}' AND r.status = '${RESERVA_STATUS.COMPLETED}'`,
+       WHERE t.conductor = ? AND t.status = '${TRAYECTO_STATUS.FINALIZADO}' AND r.status = '${RESERVA_STATUS.COMPLETED}'
+         AND (r.stripe_payment_intent_status IS NULL
+              OR r.stripe_payment_intent_status NOT IN ('${PAYMENT_STATUS.CANCELED}', '${PAYMENT_STATUS.REFUNDED}'))`,
       userStr,
     );
     const totalGanado =
@@ -1807,7 +1842,6 @@ export const ReservaController = {
   confirmarViajeExitoso,
   reclamarViaje,
   retomarPagoReserva,
-  actualizarStatusReserva,
   reservaQR,
   capturarPagosTrayecto,
   getUserStats,
